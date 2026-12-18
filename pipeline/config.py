@@ -246,12 +246,12 @@ COVER_IMAGE_MODEL = os.environ.get("STORY_COVER_IMAGE_MODEL", SHEET_IMAGE_MODEL)
 LITE_IMAGE_MODEL = os.environ.get("STORY_LITE_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
 # general default (used when a caller doesn't specify) = the page model
 IMAGE_MODEL = os.environ.get("STORY_IMAGE_MODEL", PAGE_IMAGE_MODEL)
-# Every text step runs on Gemini 4 Hydrogen (2026-11-13): one model for the bulk
+# Every text step runs on Gemini Helium (2026-12-18): one model for the bulk
 # steps, the once-per-book judgement steps and the cheap classifiers alike. Text
 # spend is small next to image generation, so a single strong model beats juggling
 # tiers. Its output cap is 65K, so the big registry/roster calls fit as they did on
 # flash. The role names below stay so any one step can still be pointed elsewhere.
-TEXT_MODEL = os.environ.get("STORY_TEXT_MODEL", "gemini-4-hydrogen")
+TEXT_MODEL = os.environ.get("STORY_TEXT_MODEL", "gemini-helium")
 # For the few once-per-book (or once-per-window) steps where judgement matters
 # more than volume: cataloguing the registry, the whole-book roster review, the
 # continuity review. Same model as TEXT_MODEL unless overridden.

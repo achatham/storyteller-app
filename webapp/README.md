@@ -367,7 +367,7 @@ parameters later.
 | `STORY_LITE_IMAGE_MODEL` | `gemini-3.1-flash-lite-image` | manual roster-sheet tweaks in the roster editor (always lite) |
 | `STORY_COVER_SIZE` / `STORY_COVER_MAXW` / `STORY_COVER_QUALITY` | `2K` / `1024` / `82` | cover generation size, stored width, WebP quality |
 | `STORY_COVER_CAST` | `3` | max characters on a cover |
-| `STORY_TEXT_MODEL` | `gemini-4-hydrogen` | every text step defaults to it, including the roles below (except vocab) |
+| `STORY_TEXT_MODEL` | `gemini-helium` | every text step defaults to it, including the roles below (except vocab) |
 | `STORY_ANALYZE_MODEL` | = text model | segmentation (page anchors + briefs) |
 | `STORY_STRONG_TEXT_MODEL` | = text model | the once-per-book judgement steps below default to it |
 | `STORY_REGISTRY_MODEL` | = strong model | entity discovery/expansion (identity-critical) |

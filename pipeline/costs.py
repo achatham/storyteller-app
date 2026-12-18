@@ -43,7 +43,9 @@ DB = Path(os.environ.get("STORY_COST_DB", str(ROOT / "output" / "costs.db")))
 # ~$0.134 (4K = 2000 tokens = ~$0.24). Reports recompute from stored token
 # counts, so editing these rates retroactively re-prices all past usage.
 PRICING = {
-    # Every text step (2026-11-13). No intro pricing; batch is half.
+    # Every text step (2026-12-18). No intro pricing; batch is half.
+    "gemini-helium":               {"in": 1.50, "out": 7.50},
+    # Previous text model (2026-11-13). No intro pricing; batch is half.
     "gemini-4-hydrogen":           {"in": 1.50, "out": 7.50},
     # Intro pricing through 2026-12-31; rises to $1.50/$7.50 on 2027-01-01 (both).
     "gemini-3.8-flash":            {"in": 0.75, "out": 3.75},    # (previous text model)
