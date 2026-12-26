@@ -85,7 +85,7 @@ class SqliteCache:
 class FirestoreCache:
     def __init__(self, project, database, collection):
         from google.cloud import firestore   # only needed when configured
-        self._col = firestore.Client(project=project, database=database).collection(collection)
+        self._col = firestore.Client(project=project or None, database=database).collection(collection)
 
     def get(self, key):
         snap = self._col.document(key).get()
@@ -99,17 +99,31 @@ _cache = None
 _cache_lock = threading.Lock()
 
 
+def _use_cloud_firestore() -> bool:
+    return os.environ.get("STORY_BACKEND", "sqlite").strip().lower() == "firestore"
+
+
 def cache():
     global _cache
     with _cache_lock:
         if _cache is None:
-            _cache = (FirestoreCache(FIRESTORE_PROJECT, FIRESTORE_DATABASE, FIRESTORE_COLLECTION)
-                      if FIRESTORE_PROJECT else SqliteCache())
+            if _use_cloud_firestore():
+                project = (
+                    os.environ.get("GOOGLE_CLOUD_PROJECT")
+                    or os.environ.get("FIREBASE_PROJECT_ID")
+                    or FIRESTORE_PROJECT
+                    or None
+                )
+                _cache = FirestoreCache(project, FIRESTORE_DATABASE, FIRESTORE_COLLECTION)
+            elif FIRESTORE_PROJECT:
+                _cache = FirestoreCache(FIRESTORE_PROJECT, FIRESTORE_DATABASE, FIRESTORE_COLLECTION)
+            else:
+                _cache = SqliteCache()
         return _cache
 
 
 def backend() -> str:
-    return "firestore" if FIRESTORE_PROJECT else "sqlite"
+    return "firestore" if (_use_cloud_firestore() or FIRESTORE_PROJECT) else "sqlite"
 
 
 # ---- lookup ----

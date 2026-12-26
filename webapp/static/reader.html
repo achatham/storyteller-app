@@ -144,7 +144,8 @@
 <script src="/static/offline.js"></script>
 <script src="/static/vocab.js"></script>
 <script>
-const BOOK_ID = __BOOK_ID__;
+const BOOK_ID = StoryRoute.bookId("__BOOK_ID__");
+const INIT_PAGE = StoryRoute.page("__PAGE__", -1);
 // Markup.toHtml renders the book's own formatting; an offline copy saved before
 // markup.js existed falls back to flat paragraphs rather than a blank page.
 function renderText(t){
@@ -159,12 +160,13 @@ let state = { i:0 };
 const LKEY = "reader:" + BOOK_ID;
 
 async function boot(){
+  if (BOOK_ID == null){ $("#splashmsg").textContent = "Missing book ID"; return; }
   let meta;
   try {
     const r = await fetch(API);
-    if (Auth.bounced(r)) return;   // expired session -> sign-in overlay
-    if (!r.ok) throw new Error("auth");
-    meta = await r.json();   // a login page is HTML -> throws, handled below
+    if (Auth.bounced(r)) return;   // unauthenticated/forbidden -> auth modal
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    meta = await r.json();
   } catch(e) {
     Auth.fail({offline: true});
     return;
@@ -183,12 +185,16 @@ async function boot(){
   // per-device cache. Resume from whichever was written most recently, so opening
   // the book on another device picks up where you actually left off (while an
   // offline local read still wins until it manages to sync back).
-  state.i = Math.min(meta.position || 0, DATA.pages.length - 1);
-  try {
-    const s = JSON.parse(localStorage.getItem(LKEY));
-    if (s && s.i != null && (s.t || 0) >= (meta.position_at || 0))
-      state.i = Math.min(s.i, DATA.pages.length - 1);
-  } catch(e){}
+  if (INIT_PAGE >= 0 && DATA.pages.length) {
+    state.i = Math.min(INIT_PAGE, DATA.pages.length - 1);
+  } else {
+    state.i = Math.min(meta.position || 0, DATA.pages.length - 1);
+    try {
+      const s = JSON.parse(localStorage.getItem(LKEY));
+      if (s && s.i != null && (s.t || 0) >= (meta.position_at || 0))
+        state.i = Math.min(s.i, DATA.pages.length - 1);
+    } catch(e){}
+  }
 
   $("#bk").textContent = DATA.title;
   $("#chap").innerHTML = DATA.chapters.map(c =>
@@ -294,13 +300,14 @@ if (!fsSupported()) $("#fs").style.display = "none";
 $("#fs").onclick = e => { e.stopPropagation(); toggleFS(); };
 $("#vocab").onclick = e => { e.stopPropagation(); window.location.href = (window.Vocab && Vocab.vocabUrl) ? Vocab.vocabUrl() : "/vocab"; };
 // long-press a word to save it to the kid's vocabulary list
-if (window.Vocab) Vocab.attach({ root: document.querySelector(".read"), bookId: BOOK_ID, getPage: () => state.i });
+if (BOOK_ID != null && window.Vocab) Vocab.attach({ root: document.querySelector(".read"), bookId: BOOK_ID, getPage: () => state.i });
 if (window.Vocab && Vocab.bindKidSelect) Vocab.bindKidSelect($("#vkid"));
-$("#bookview").onclick = e => { e.stopPropagation(); window.location.href = "/book/" + BOOK_ID; };
+$("#bookview").onclick = e => { e.stopPropagation(); window.location.href = BOOK_ID != null ? "/book/" + BOOK_ID : "/"; };
 
 // ---- save-for-offline (stores the whole book + pictures in IndexedDB) ----
 let offBusy = false, offAbort = null;
 async function refreshOffline(){
+  if (BOOK_ID == null) return;
   const info = await Offline.info(BOOK_ID).catch(()=>null);
   if (offBusy) return;
   if (info){

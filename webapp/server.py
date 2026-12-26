@@ -47,13 +47,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from pipeline import costs
 from pipeline.config import STYLES
 
-from . import bake_progress, continuity, cover, db, define, flow, lemma, scene, srs
+from . import auth, bake_progress, continuity, cover, db, define, flow, jobs, lemma, scene, srs, storage
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 
@@ -80,7 +80,12 @@ WORK = Path(os.environ.get("STORY_WORK", str(ROOT / "output" / "work")))
 LOGS = Path(os.environ.get("STORY_LOGS", str(ROOT / "output" / "logs")))
 PREFETCH = int(os.environ.get("STORY_PREFETCH", "2"))
 GEN_CONCURRENCY = int(os.environ.get("STORY_GEN_CONCURRENCY", "3"))
-MAX_BOOK_BYTES = int(os.environ.get("STORY_MAX_BOOK_BYTES", str(50 * 1024 * 1024)))
+_DEFAULT_MAX_BOOK_BYTES = (
+    31457280
+    if (db.is_firestore() or storage.is_gcs())
+    else 50 * 1024 * 1024
+)
+MAX_BOOK_BYTES = int(os.environ.get("STORY_MAX_BOOK_BYTES", str(_DEFAULT_MAX_BOOK_BYTES)))
 MAX_UPLOADS_PER_MINUTE = int(os.environ.get("STORY_MAX_UPLOADS_PER_MINUTE", "6"))
 
 if MAX_BOOK_BYTES <= 0 or MAX_UPLOADS_PER_MINUTE <= 0:
@@ -111,11 +116,14 @@ def _launch(kind: str, book_id: int, args: list[str], env: dict, log_name: str) 
 
 
 def _cancel_local_jobs(book_id: int, kinds: set[str] | None = None) -> list[str]:
-    """Terminate selected local workers and persist a cancellation result.
+    """Terminate selected local workers (or cancel Cloud Run Job executions) and
+    persist a cancellation result.
 
     Cancellation intentionally preserves uploaded source, registry, generated art,
     and any previously-built EPUB so the user can safely retry later.
     """
+    if jobs.is_cloudrun():
+        return jobs.get_dispatcher().cancel(book_id, kinds)
     cancelled = []
     for key, proc in list(_children.items()):
         kind, bid = key
@@ -132,11 +140,9 @@ def _cancel_local_jobs(book_id: int, kinds: set[str] | None = None) -> list[str]
 def _cancel_batch_api_jobs(book_id: int):
     """Best-effort cancellation of provider jobs created by a bake/EPUB worker."""
     from pipeline import gem
-    with db.conn() as c:
-        rows = c.execute("SELECT job_name, state FROM batch_jobs WHERE book_id=?",
-                         (book_id,)).fetchall()
+    rows = db.bjobs_for_book(book_id)
     for row in rows:
-        if row["job_name"] and row["state"] not in gem.BATCH_TERMINAL:
+        if row.get("job_name") and row.get("state") not in gem.BATCH_TERMINAL:
             try:
                 gem._client.batches.cancel(name=row["job_name"])
             except Exception:  # noqa: BLE001 -- remote cancellation is best-effort
@@ -170,11 +176,20 @@ def _valid_upload(filename: str, data: bytes) -> str:
 
 def _resume_interrupted_work():
     db.init()
+    for d in (WORK, LOGS):
+        d.mkdir(parents=True, exist_ok=True)
+    if jobs.is_cloudrun():
+        # In Cloud Run, long-running jobs execute independently in Cloud Run Jobs
+        # and outlive scale-to-zero API restarts. Only prune stale local renders.
+        if db.is_firestore():
+            from . import db_firestore
+            n = db_firestore.get_store().reset_generating(max_age_s=300.0)
+            if n:
+                print(f"[server] reset {n} stale scene generation(s)", flush=True)
+        return
     n_jobs = db.interrupt_running_jobs()
     if n_jobs:
         print(f"[server] marked {n_jobs} interrupted worker job(s)", flush=True)
-    for d in (WORK, LOGS):
-        d.mkdir(parents=True, exist_ok=True)
     # a generation interrupted by a restart leaves a 'generating' row with no
     # image; clear those so the page can be drawn again (instead of being skipped)
     n = db.reset_generating()
@@ -233,8 +248,19 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Storyteller", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
-# The reverse proxy remains the authentication boundary, but these headers are
-# useful even on a trusted LAN and keep an accidental direct deployment safer.
+
+@app.middleware("http")
+async def require_auth(request: Request, call_next):
+    principal, err = auth.authenticate_request(request)
+    if err is not None:
+        return err
+    request.state.user_email = (principal or {}).get("email")
+    request.state.auth_kind = (principal or {}).get("kind")
+    return await call_next(request)
+
+
+# Security headers run outermost (FastAPI executes middlewares in reverse order
+# of registration) so even 401/403 responses carry hardened headers.
 @app.middleware("http")
 async def harden_http(request: Request, call_next):
     response = await call_next(request)
@@ -243,6 +269,59 @@ async def harden_http(request: Request, call_next):
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     return response
+
+
+@app.get("/api/health")
+def api_health():
+    return {
+        "ok": True,
+        "backend": db.backend_name(),
+        "storage": storage.storage_mode(),
+        "auth_mode": auth.auth_mode(),
+        "job_runner": jobs.job_runner_mode(),
+        "version": APP_VERSION,
+    }
+
+
+@app.get("/api/auth/me")
+def api_auth_me(request: Request):
+    return {
+        "ok": True,
+        "email": getattr(request.state, "user_email", None),
+        "auth_mode": auth.auth_mode(),
+    }
+
+
+@app.post("/api/auth/session")
+async def api_auth_session(request: Request, body: dict | None = Body(None)):
+    mode = auth.auth_mode()
+    if mode == "none":
+        return {"ok": True, "email": None, "auth_mode": "none"}
+    token = ""
+    if isinstance(body, dict):
+        token = str(body.get("idToken") or body.get("id_token") or "").strip()
+    if not token:
+        token = auth.extract_bearer(request) or ""
+    email, cookie, err = await asyncio.to_thread(auth.mint_session_from_id_token, token)
+    if err is not None:
+        return err
+    resp = JSONResponse({"ok": True, "email": email, "auth_mode": mode})
+    auth.set_session_cookie(resp, cookie or "")
+    return resp
+
+
+@app.delete("/api/auth/session")
+def api_auth_session_delete():
+    resp = JSONResponse({"ok": True})
+    auth.clear_session_cookie(resp)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    resp = JSONResponse({"ok": True})
+    auth.clear_session_cookie(resp)
+    return resp
 
 
 def _safe_backfill():
@@ -308,6 +387,9 @@ def schedule_prefetch(book_id: int, start: int, n: int, total: int):
 # ---------------- processing ----------------
 
 def start_processing(book_id: int):
+    if jobs.is_cloudrun():
+        jobs.get_dispatcher().launch("process", book_id)
+        return
     book = db.get_book(book_id)
     f = db.get_book_file(book_id)
     if not book or not f:
@@ -339,9 +421,11 @@ def start_processing(book_id: int):
 
 
 def start_bake(book_id: int):
-    """Launch the whole-book Batch-API bake as a detached subprocess (long-running,
-    polls batch jobs). It reads book/style/pages/roster straight from the DB, so it
-    only needs the app DB path in its env."""
+    """Launch the whole-book Batch-API bake as a detached subprocess (or Cloud Run
+    Job in cloud mode)."""
+    if jobs.is_cloudrun():
+        jobs.get_dispatcher().launch("bake", book_id)
+        return
     env = dict(os.environ)
     env["STORY_APP_DB"] = str(db.DB)
     env["STORY_RUN"] = f"book:{book_id}"
@@ -350,9 +434,11 @@ def start_bake(book_id: int):
 
 
 def start_epub(book_id: int):
-    """Launch the EPUB build as a detached subprocess. It illustrates any missing
-    pages (via the bake) first, then assembles the .epub -- long-running, so it
-    runs out-of-band and the UI polls the epub_jobs row for progress."""
+    """Launch the EPUB build as a detached subprocess (or Cloud Run Job in cloud
+    mode)."""
+    if jobs.is_cloudrun():
+        jobs.get_dispatcher().launch("epub", book_id)
+        return
     env = dict(os.environ)
     env["STORY_APP_DB"] = str(db.DB)
     env["STORY_RUN"] = f"book:{book_id}"
@@ -438,7 +524,7 @@ def api_styles():
 
 
 @app.get("/api/styles/{key}/sample")
-async def api_style_sample(key: str):
+async def api_style_sample(key: str, request: Request):
     if key not in STYLES:
         raise HTTPException(404, "unknown style")
     data = await asyncio.to_thread(db.get_style_sample, key)
@@ -450,8 +536,11 @@ async def api_style_sample(key: str):
             raise HTTPException(503, f"sample generation failed: {str(ex)[:160]}")
     if not data:
         raise HTTPException(404, "no sample")
-    return Response(content=data, media_type="image/webp",
-                    headers={"Cache-Control": "public, max-age=31536000"})
+    etag = '"' + hashlib.md5(data).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": "public, max-age=31536000"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=data, media_type="image/webp", headers=headers)
 
 
 @app.get("/api/books")
@@ -634,10 +723,15 @@ def api_bake_log(book_id: int, lines: int = 40):
     """The tail of the bake worker's log, for the settings page's details panel."""
     if not db.get_book(book_id):
         raise HTTPException(404, "no such book")
+    lines = max(1, min(lines, 400))
+    if storage.is_gcs():
+        tail = storage.get_storage().read_log_tail(
+            storage.log_key("bake", book_id), lines=lines
+        )
+        return {"lines": tail}
     path = LOGS / f"bake_{book_id}.log"
     if not path.exists():
         return {"lines": []}
-    lines = max(1, min(lines, 400))
     with open(path, "rb") as f:
         f.seek(0, 2)
         size = f.tell()
@@ -649,7 +743,7 @@ def api_bake_log(book_id: int, lines: int = 40):
 def _epub_status(book_id: int) -> dict:
     job = db.epub_get(book_id)
     # A cancelled rebuild deliberately keeps an older completed file downloadable.
-    ready = bool(job and job["status"] in ("ready", "cancelled") and db.epub_path(book_id).exists())
+    ready = bool(job and job["status"] in ("ready", "cancelled") and db.epub_exists(book_id))
     have = {idx for idx, data in db.iter_scene_blobs(book_id) if data}
     total = db.get_book(book_id)["num_pages"] or 0
     return {
@@ -709,10 +803,40 @@ def api_epub_file(book_id: int):
     book = db.get_book(book_id)
     if not book:
         raise HTTPException(404, "no such book")
+    fname = re.sub(r"[^A-Za-z0-9]+", "-", (book["title"] or f"book{book_id}")).strip("-") or f"book{book_id}"
+    if storage.is_gcs():
+        store = storage.get_storage()
+        key = storage.epub_key(book_id)
+        if not store.exists(key):
+            raise HTTPException(404, "no epub built yet")
+        signed = store.signed_download_url(
+            key, filename=f"{fname}.epub", content_type="application/epub+zip"
+        )
+        if signed:
+            return RedirectResponse(signed, status_code=302, headers={"Cache-Control": "no-store"})
+        # Fallback when IAM SignBlob (roles/iam.serviceAccountTokenCreator) is not configured:
+        # stream directly if <= 30 MiB (safely under Firebase Hosting's 32 MiB cap).
+        size = store.size(key)
+        if size is not None and size > 30 * 1024 * 1024:
+            raise HTTPException(
+                503,
+                "EPUB exceeds 30 MiB direct response limit and signed URLs are unavailable "
+                "(grant roles/iam.serviceAccountTokenCreator on storyteller-api)",
+            )
+        data = store.get_bytes(key)
+        if not data:
+            raise HTTPException(404, "no epub built yet")
+        return Response(
+            content=data,
+            media_type="application/epub+zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}.epub"',
+                "Cache-Control": "no-store",
+            },
+        )
     path = db.epub_path(book_id)
     if not path.exists():
         raise HTTPException(404, "no epub built yet")
-    fname = re.sub(r"[^A-Za-z0-9]+", "-", (book["title"] or f"book{book_id}")).strip("-") or f"book{book_id}"
     return FileResponse(str(path), media_type="application/epub+zip",
                         filename=f"{fname}.epub")
 

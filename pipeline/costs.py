@@ -136,7 +136,14 @@ def _book_budget(run: str) -> float | None:
     return budget if budget > 0 else None
 
 
+def _use_firestore() -> bool:
+    return os.environ.get("STORY_BACKEND", "sqlite").strip().lower() == "firestore"
+
+
 def _run_cost(run: str) -> float:
+    if _use_firestore():
+        from . import costs_firestore
+        return costs_firestore.run_cost(run)
     with _conn() as c:
         row = c.execute("SELECT COALESCE(SUM(cost_usd),0) AS total FROM usage WHERE run=?", (run,)).fetchone()
     return float(row[0] or 0)
@@ -162,6 +169,13 @@ def record(model: str, kind: str, input_tokens: int, output_tokens: int,
     batch result was paid for when the job ran, so refusing to record it only throws
     away an image we already bought (and every later result in the same job). Batch
     spend is capped at submission instead (check_budget)."""
+    if _use_firestore():
+        from . import costs_firestore
+        return costs_firestore.record(
+            model, kind, input_tokens, output_tokens,
+            total_tokens=total_tokens, images=images, run=run, batch=batch,
+            thought_tokens=thought_tokens, image_tokens=image_tokens,
+        )
     cost = cost_for(model, input_tokens, output_tokens, batch=batch,
                     thought_tokens=thought_tokens, image_tokens=image_tokens)
     total = (total_tokens if total_tokens is not None
@@ -200,6 +214,9 @@ def _rows(where: str = "", params: tuple = ()):
 def report(run: str | None = None) -> str:
     """Human-readable text/image split + total. If run is given, scope to it;
     otherwise report cumulative (all-time)."""
+    if _use_firestore():
+        from . import costs_firestore
+        return costs_firestore.report(run)
     where, params, scope = "", (), "cumulative (all-time)"
     if run is not None:
         where, params, scope = "WHERE run = ?", (run,), f"run = {run!r}"
@@ -241,6 +258,9 @@ def report(run: str | None = None) -> str:
 def book_report(book_id) -> dict:
     """Cost attributed to one book: the new `book:<id>` tag plus the historical
     processing rows keyed by its work dir (.../work/<id>). Recomputed from tokens."""
+    if _use_firestore():
+        from . import costs_firestore
+        return costs_firestore.book_report(book_id)
     with _conn() as c:
         rows = c.execute(
             "SELECT model, kind, SUM(input_tokens), SUM(output_tokens), SUM(images), batch, "

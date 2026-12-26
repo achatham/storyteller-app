@@ -135,21 +135,21 @@
 </div></div>
 <script src="/static/auth.js"></script>
 <script>
-const ID = __BOOK_ID__;
+const ID = StoryRoute.bookId("__BOOK_ID__");
 const $ = s => document.querySelector(s);
-$("#back").href = "/settings/" + ID;
+$("#back").href = ID != null ? "/settings/" + ID : "/";
 
-// Fetch JSON, treating an auth-proxy bounce (redirect / non-OK / login HTML) as
-// "not signed in" rather than letting it render as blank or stale content.
+// Fetch JSON, surfacing auth rejections (401/403) via the shared auth modal.
 async function getJSON(url, opts){
   const r = await fetch(url, Object.assign({cache:"no-store"}, opts));
-  if (Auth.bounced(r)) throw new Error("auth");   // expired session -> sign-in overlay
-  if (!r.ok) throw new Error("not signed in (HTTP " + r.status + ")");
-  return r.json();   // login pages are HTML -> this throws, caught the same way
+  if (Auth.bounced(r)) throw new Error("auth");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
 }
 function signInPrompt(msg){ Auth.fail({offline: true}); }
 
 (async () => {
+  if (ID == null) { $("#title").textContent = "Missing book ID"; return; }
   let b, roster;
   try {
     b = await getJSON("/api/books/"+ID);

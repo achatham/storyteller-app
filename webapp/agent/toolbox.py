@@ -119,37 +119,32 @@ class StoryToolbox:
         """Search book pages by index range, text/brief keyword, or low scene score."""
         q = (query or "").strip().lower()
         rows: list[dict[str, Any]] = []
-        with db.conn() as c:
-            for p in c.execute(
-                "SELECT idx, chapter_idx, title, setting, brief, cast_json, read_text "
-                "FROM pages WHERE book_id=? ORDER BY idx",
-                (self.book_id,),
-            ):
-                idx = int(p["idx"])
-                if start_idx is not None and idx < start_idx:
-                    continue
-                if end_idx is not None and idx > end_idx:
-                    continue
-                sr = db.scene_row(self.book_id, idx)
-                score = sr.get("score") if sr else None
-                if low_score_only and score is not None and score >= 4:
-                    continue
-                txt = markup.plain(p["read_text"] or "")
-                hay = f"{p['brief'] or ''} {p['setting'] or ''} {txt}".lower()
-                if q and q not in hay:
-                    continue
-                rows.append({
-                    "idx": idx,
-                    "chapter_idx": p["chapter_idx"],
-                    "title": p["title"],
-                    "setting": p["setting"],
-                    "brief": p["brief"],
-                    "cast": json.loads(p["cast_json"] or "[]"),
-                    "score": score,
-                    "text_snippet": txt[:260],
-                })
-                if len(rows) >= limit:
-                    break
+        for p in db.search_pages_raw(self.book_id):
+            idx = int(p["idx"])
+            if start_idx is not None and idx < start_idx:
+                continue
+            if end_idx is not None and idx > end_idx:
+                continue
+            sr = db.scene_row(self.book_id, idx)
+            score = sr.get("score") if sr else None
+            if low_score_only and score is not None and score >= 4:
+                continue
+            txt = markup.plain(p["read_text"] or "")
+            hay = f"{p['brief'] or ''} {p['setting'] or ''} {txt}".lower()
+            if q and q not in hay:
+                continue
+            rows.append({
+                "idx": idx,
+                "chapter_idx": p["chapter_idx"],
+                "title": p["title"],
+                "setting": p["setting"],
+                "brief": p["brief"],
+                "cast": json.loads(p["cast_json"] or "[]"),
+                "score": score,
+                "text_snippet": txt[:260],
+            })
+            if len(rows) >= limit:
+                break
         return {"ok": True, "count": len(rows), "pages": rows, "image_paths": []}
 
     def inspect_page(self, page_idx: int) -> dict[str, Any]:
@@ -199,31 +194,30 @@ class StoryToolbox:
     def inspect_spec_errors(self) -> dict[str, Any]:
         """Inspect stored scene attempts/traces for spec_error != 'none' and low-score pages."""
         findings: list[dict[str, Any]] = []
-        with db.conn() as c:
-            rows = c.execute(
-                "SELECT idx, gen_id, attempt, mode, min_score, critique "
-                "FROM scene_attempts WHERE book_id=? ORDER BY idx, gen_id, attempt",
-                (self.book_id,),
-            ).fetchall()
-        for r in rows:
-            if not r["critique"]:
-                continue
-            try:
-                cj = json.loads(r["critique"])
-            except json.JSONDecodeError:
-                continue
-            se = cj.get("spec_error") or {}
+        for r in db.scene_attempts_for_book(self.book_id):
+            if r.get("critique"):
+                try:
+                    cj = json.loads(r["critique"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                se = cj.get("spec_error") or {}
+                issues = cj.get("issues", [])
+                fix_hint = cj.get("fix_hint", "")
+            else:
+                se = r.get("spec_error") or {}
+                issues = r.get("issues") or []
+                fix_hint = r.get("fix_hint") or ""
             layer = str(se.get("layer") or "none").lower()
-            if layer != "none" or (r["min_score"] is not None and r["min_score"] < 4):
+            if layer != "none" or (r.get("min_score") is not None and r["min_score"] < 4):
                 findings.append({
                     "page_idx": r["idx"],
                     "gen_id": r["gen_id"],
                     "attempt": r["attempt"],
-                    "mode": r["mode"],
-                    "min_score": r["min_score"],
+                    "mode": r.get("mode"),
+                    "min_score": r.get("min_score"),
                     "spec_error": se if layer != "none" else None,
-                    "issues": cj.get("issues", []),
-                    "fix_hint": cj.get("fix_hint", ""),
+                    "issues": issues,
+                    "fix_hint": fix_hint,
                 })
         return {"ok": True, "count": len(findings), "findings": findings[:50], "image_paths": []}
 

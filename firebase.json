@@ -1,0 +1,94 @@
+{
+  "firestore": {
+    "database": "(default)",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": "webapp/static",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**",
+      "index.html",
+      "export.html"
+    ],
+    "headers": [
+      {
+        "source": "**/*.html",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "/@(sw.js|manifest.webmanifest)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "/style_refs/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=31536000, immutable"
+          }
+        ]
+      }
+    ],
+    "rewrites": [
+      {
+        "source": "/api/**",
+        "run": {
+          "serviceId": "storyteller-api",
+          "region": "us-west1"
+        }
+      },
+      {
+        "source": "/static/**",
+        "run": {
+          "serviceId": "storyteller-api",
+          "region": "us-west1"
+        }
+      },
+      {
+        "source": "/",
+        "destination": "/hub.html"
+      },
+      {
+        "source": "/book/**",
+        "destination": "/book.html"
+      },
+      {
+        "source": "/read/**",
+        "destination": "/reader.html"
+      },
+      {
+        "source": "/settings/**",
+        "destination": "/settings.html"
+      },
+      {
+        "source": "/roster/**",
+        "destination": "/roster.html"
+      },
+      {
+        "source": "/debug/**",
+        "destination": "/debug.html"
+      },
+      {
+        "source": "/history",
+        "destination": "/history.html"
+      },
+      {
+        "source": "/vocab",
+        "destination": "/vocab.html"
+      }
+    ]
+  }
+}

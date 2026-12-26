@@ -41,10 +41,9 @@
       let r;
       try { r = await fetch(path + bust, { cache: "no-store", signal }); }
       catch (e) { if (e.name === "AbortError") throw e; return null; }
-      // A sign-in bounce is not an image -- either a redirected 200 carrying the
-      // auth proxy's login page, or a 401 carrying X-Auth-Login. Saving either
-      // as image/webp would store a broken picture, so abort the whole download
-      // and raise the sign-in overlay rather than silently baking in garbage.
+      // An auth rejection (401/403) is not an image -- abort the download and
+      // let auth.js surface the sign-in / not-authorized modal rather than
+      // silently baking an error response into IndexedDB.
       if (window.Auth && Auth.bounced(r)) throw new Error("Please sign in first");
       if (r.status === 200) return await r.blob();
       if (r.status === 202) { await sleep(2000, signal); continue; }
@@ -123,6 +122,7 @@
       onProgress({ phase: "text", done: 0, total: 0, bytes: 0 });
 
       const metaRes = await fetch(base, { cache: "no-store", signal });
+      if (window.Auth && Auth.bounced(metaRes)) throw new Error("Please sign in first");
       if (metaRes.redirected) throw new Error("Please sign in first");
       if (!metaRes.ok) throw new Error("Couldn’t load this book");
       const meta = await metaRes.clone().json();
@@ -137,11 +137,16 @@
 
       // page text (classic reader) + per-chapter flows (paginated reader)
       aborted(signal);
-      await saveResponse(id, base + "/pages", await fetch(base + "/pages", { cache: "no-store", signal }));
+      const pagesRes = await fetch(base + "/pages", { cache: "no-store", signal });
+      if (window.Auth && Auth.bounced(pagesRes)) throw new Error("Please sign in first");
+      if (!pagesRes.ok) throw new Error("Couldn’t load book pages");
+      await saveResponse(id, base + "/pages", pagesRes);
       for (const c of (meta.chapters || [])) {
         aborted(signal);
-        await saveResponse(id, base + "/chapter/" + c.idx,
-          await fetch(base + "/chapter/" + c.idx, { cache: "no-store", signal }));
+        const chapRes = await fetch(base + "/chapter/" + c.idx, { cache: "no-store", signal });
+        if (window.Auth && Auth.bounced(chapRes)) throw new Error("Please sign in first");
+        if (!chapRes.ok) throw new Error("Couldn’t load chapter " + c.idx);
+        await saveResponse(id, base + "/chapter/" + c.idx, chapRes);
       }
 
       // every page image. `done` counts pages attempted (drives the progress bar);

@@ -434,6 +434,7 @@ def segment(book_id, registry, workers: int = 4, report=None):
                         s.get("illustration_brief", ""), s.get("cast", []),
                         image_anchor=s.get("image_anchor"))
             page_idx += 1
+    db.rebuild_pages_bundle(book_id)
     return page_idx
 
 
@@ -617,20 +618,59 @@ def backfill_metadata(force=False):
               f"{changed or 'unchanged'}  [raw={raw}]", flush=True)
 
 
+def _bootstrap_env_for_job(book_id: int):
+    """Ensure pipeline env vars + local working copy of the book file exist when
+    invoked standalone as a Cloud Run Job (without server.py sharing local disk)."""
+    from pathlib import Path
+
+    os.environ.setdefault("STORY_RUN", f"book:{book_id}")
+    existing_pdf = os.environ.get("STORY_PDF", "").strip()
+    if existing_pdf and Path(existing_pdf).is_file():
+        return
+    book = db.get_book(book_id)
+    f = db.get_book_file(book_id)
+    if not book or not f:
+        raise RuntimeError(f"book {book_id} or its source file was not found")
+    _mime, data = f
+    work_root = Path(os.environ.get("STORY_WORK", str(db.ROOT / "output" / "work")))
+    workdir = work_root / str(book_id)
+    workdir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(book["filename"] or "book.epub").suffix or ".epub"
+    src = workdir / f"source{suffix}"
+    src.write_bytes(data)
+    os.environ.update({
+        "STORY_PDF": str(src),
+        "STORY_BOOK": book["title"] or "",
+        "STORY_AUTHOR": book["author"] or "",
+        "STORY_LABEL": "",
+        "STORY_STYLE": book["style"] or "watercolor",
+        "STORY_WORDS_PER_PAGE": str(book["words_per_page"] or 200),
+        "STORY_BODY": "1,0",
+        "STORY_OUT": str(workdir),
+        "STORY_REGISTRY": str(workdir / "registry.json"),
+        "STORY_ASSETS": str(workdir / "sheets"),
+        "STORY_RUN": f"book:{book_id}",
+    })
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--backfill-metadata":
         backfill_metadata(force="--force" in sys.argv[2:])
         return
     book_id = int(sys.argv[1])
-    try:
-        run(book_id)
-    except Exception as ex:  # noqa: BLE001
-        traceback.print_exc()
-        db.set_status(book_id, "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
-        db.job_finish(book_id, "process", "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
-        sys.exit(1)
-    else:
-        db.job_finish(book_id, "process")
+    from . import jobs
+
+    with jobs.WorkerLogTee("process", book_id):
+        try:
+            _bootstrap_env_for_job(book_id)
+            run(book_id)
+        except Exception as ex:  # noqa: BLE001
+            traceback.print_exc()
+            db.set_status(book_id, "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
+            db.job_finish(book_id, "process", "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
+            sys.exit(1)
+        else:
+            db.job_finish(book_id, "process")
 
 
 if __name__ == "__main__":
