@@ -1,7 +1,8 @@
-// Long-press a word in the reader to save it to the book's vocabulary list.
+// Long-press a word in the reader to save it to the kid's vocabulary list.
 //
 //   Vocab.attach({ root, bookId, getPage })
 //   Vocab.bindKidSelect(selectEl)   // the reader menu's "vocabulary for" picker
+//   Vocab.bindVocabLink(linkEl)     // keeps the menu's Vocabulary link on the current kid
 //
 // Words belong to kids. A save goes to the book's default kid; the toast shows
 // the kids as chips so a word from a book read together can be given to one of
@@ -25,7 +26,7 @@
 // and the iOS callout are turned off inside root, or the browser's own
 // long-press (select + magnifier) would fight this one.
 //
-// Words already on the book's list are marked wherever they appear in the text.
+// Words on the kid's list (from any book) are marked wherever they appear in the text.
 // That does wrap text in <mark>s, but only the few saved words, not every word.
 // A MutationObserver re-marks whenever the reader swaps in a new page or chapter,
 // so the readers don't need to call anything after they render.
@@ -139,8 +140,10 @@
     return ctx.loaded;
   }
 
-  // ---- "vocabulary for" picker in the reader menu ----
+  // ---- "vocabulary for" picker and vocab-page links in the reader menu ----
   const kidSelects = [];
+  const vocabLinks = [];
+  const vocabUrl = () => ctx.kidId != null ? `/vocab?kid=${ctx.kidId}` : "/vocab";
   function fillKidSelects() {
     for (const sel of kidSelects) {
       sel.innerHTML = ctx.kids.length
@@ -150,6 +153,12 @@
       sel.disabled = !ctx.kids.length;
       sel.value = ctx.kidId == null ? "" : String(ctx.kidId);
     }
+    for (const a of vocabLinks) a.href = vocabUrl();
+  }
+  function bindVocabLink(a) {
+    if (!a) return;
+    vocabLinks.push(a);
+    a.href = vocabUrl();
   }
   function bindKidSelect(sel) {
     if (!sel) return;
@@ -212,8 +221,12 @@
     // the headword it's learned under, and the printed form if that differs
     const w = `<b>${esc(cur.word)}</b>` + (cur.form && cur.form !== cur.word
       ? ` <span style="opacity:.7">(${esc(cur.form)})</span>` : "");
-    if (!cur.isNew) return name ? `${w} <span style="opacity:.7">· on ${esc(name)}’s list</span>`
-                                : `${w} <span style="opacity:.7">· on the list</span>`;
+    if (!cur.isNew) {
+      const from = cur.book_id && cur.book_id !== ctx.bookId && cur.title
+        ? ` (from ${esc(cur.title)})` : "";
+      return name ? `${w} <span style="opacity:.7">· on ${esc(name)}’s list${from}</span>`
+                  : `${w} <span style="opacity:.7">· on the list${from}</span>`;
+    }
     if (name) return `Saved ${w} for ${esc(name)}`;
     return ctx.kids.length ? `Saved ${w} — <span class="ask">whose word?</span>` : `Saved ${w}`;
   }
@@ -238,6 +251,12 @@
         if (!r.ok) throw new Error();
         const row = await r.json();
         cur.id = row.id; cur.kid_id = row.kid_id;
+        if (row.merged) {
+          cur.isNew = false;
+          cur.book_id = row.book_id; cur.title = row.title;
+          toast.querySelector(".undo").hidden = true;
+        }
+        if (ctx.kidId != null && cur.kid_id !== ctx.kidId) loadContext();
       } catch (_) { return; }
       if (tok === toastTok) paint();
     };
@@ -360,7 +379,8 @@
     }
     await ctx.loaded;   // kid names for the toast
     const form = hit.word.toLowerCase().replace(/['’]s$/, "");
-    const cur = { id: row.id, word: row.word, form, kid_id: row.kid_id ?? null, isNew: row.new };
+    const cur = { id: row.id, word: row.word, form, kid_id: row.kid_id ?? null,
+                  book_id: row.book_id, title: row.title, isNew: row.new };
     const words = [row.word, ...(row.forms || [])];
     let tok;
     for (const w of words) saved.add(w);
@@ -422,5 +442,5 @@
     }, true);
   }
 
-  window.Vocab = { attach, bindKidSelect };
+  window.Vocab = { attach, bindKidSelect, bindVocabLink, vocabUrl };
 })();

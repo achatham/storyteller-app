@@ -536,6 +536,14 @@ def run(book_id: int):
     # scene via the Batch API (~50% cheaper). No lazy warm; scenes come from the bake.
     mode = (db.get_book(book_id) or {}).get("illustration_mode") or "lazy"
     if mode == "batch":
+        from pipeline.config import AGENT_HARNESS
+        if AGENT_HARNESS:
+            try:
+                from .agent import directors
+                db.set_status(book_id, "roster", "auditing cast & variants")
+                directors.run_prebatch_director(book_id)
+            except Exception as ex:  # noqa: BLE001 -- best-effort pre-batch cleanup
+                print(f"[process] prebatch director skipped ({ex})", flush=True)
         from . import scene
         db.set_status(book_id, "roster", "drawing the full roster")
         scene.draw_all_sheets(book_id)

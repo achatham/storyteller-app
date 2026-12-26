@@ -1,11 +1,19 @@
 # secrets / credentials
 .env
+.env.*
+!.env.example
+secrets/
+.firebase/
 
 # generated output (registry, sheets, scenes, books, readers, cost db, logs)
 output/
+experiments/
 
 # docker volume: sqlite db (books + art), scratch work dirs, logs
 data/
+*.db
+*.db-wal
+*.db-shm
 
 # input books are copyrighted; keep only the public-domain A Christmas Carol
 stories/*
@@ -17,8 +25,11 @@ stories/*
 /run_flash_compare.sh
 /finalize_downscale.sh
 
-# python
+# python / tooling caches
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
+.ruff_cache/
+.claude/
 .DS_Store

@@ -331,6 +331,22 @@ CREATE TABLE IF NOT EXISTS definitions (
     json       TEXT NOT NULL,
     created_at REAL
 );
+-- Curated borderless, character-free medium specimens per style key (Wave 0 Style Lock).
+CREATE TABLE IF NOT EXISTS style_medium_refs (
+    style_key  TEXT PRIMARY KEY,
+    mime       TEXT,
+    data       BLOB,
+    updated_at REAL
+);
+-- Resumable Antigravity SDK agent sessions (director / continuity triage / page chat).
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    book_id    INTEGER REFERENCES books(id) ON DELETE CASCADE,
+    scope      TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    state_json TEXT,
+    updated_at REAL,
+    PRIMARY KEY (book_id, scope)
+);
 """
 
 
@@ -736,6 +752,38 @@ def get_page(book_id, idx) -> dict | None:
         return dict(r) if r else None
 
 
+def set_page_cast(book_id, idx: int, cast: list[dict]):
+    with conn() as c:
+        c.execute("UPDATE pages SET cast_json=? WHERE book_id=? AND idx=?",
+                  (json.dumps(cast), book_id, idx))
+
+
+def swap_page_variant(book_id, entity_id: str, from_variant: str,
+                      to_variant: str, pages: set[int] | None = None) -> list[int]:
+    changed = []
+    with conn() as c:
+        rows = c.execute("SELECT idx, cast_json FROM pages WHERE book_id=? ORDER BY idx",
+                         (book_id,)).fetchall()
+        for r in rows:
+            idx = r["idx"]
+            if pages is not None and idx not in pages:
+                continue
+            raw = r["cast_json"]
+            if not raw:
+                continue
+            cast = json.loads(raw)
+            dirty = False
+            for item in cast:
+                if item.get("entity_id") == entity_id and item.get("variant_id") == from_variant:
+                    item["variant_id"] = to_variant
+                    dirty = True
+            if dirty:
+                c.execute("UPDATE pages SET cast_json=? WHERE book_id=? AND idx=?",
+                          (json.dumps(cast), book_id, idx))
+                changed.append(idx)
+    return changed
+
+
 # ---------------- sheets (roster reference images) ----------------
 
 def save_sheet(book_id, entity_id, variant_id, data, mime="image/webp"):
@@ -1132,6 +1180,56 @@ def save_style_sample(style_key, data, mime="image/webp"):
 def styles_with_samples() -> set:
     with conn() as c:
         return {r["style_key"] for r in c.execute("SELECT style_key FROM style_samples")}
+
+
+def get_style_medium_ref(style_key: str) -> bytes | None:
+    with conn() as c:
+        r = c.execute("SELECT data FROM style_medium_refs WHERE style_key=?",
+                      (style_key,)).fetchone()
+        return r["data"] if r else None
+
+
+def save_style_medium_ref(style_key: str, data: bytes, mime: str = "image/webp"):
+    with conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO style_medium_refs(style_key,mime,data,updated_at) "
+            "VALUES (?,?,?,?)",
+            (style_key, mime, data, time.time()),
+        )
+
+
+def styles_with_medium_refs() -> set[str]:
+    with conn() as c:
+        return {r["style_key"] for r in c.execute("SELECT style_key FROM style_medium_refs")}
+
+
+def update_page_brief(book_id: int, idx: int, brief: str):
+    """Convenience helper to update a single page's illustration brief."""
+    update_page_plan(book_id, idx, brief=brief)
+
+
+def agent_session_get(book_id: int, scope: str) -> dict | None:
+    with conn() as c:
+        r = c.execute(
+            "SELECT book_id, scope, session_id, state_json, updated_at "
+            "FROM agent_sessions WHERE book_id=? AND scope=?",
+            (book_id, scope),
+        ).fetchone()
+    if not r:
+        return None
+    out = dict(r)
+    out["state"] = json.loads(out.pop("state_json") or "{}")
+    return out
+
+
+def agent_session_upsert(book_id: int, scope: str, session_id: str,
+                         state: dict | None = None):
+    with conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO agent_sessions(book_id,scope,session_id,state_json,updated_at) "
+            "VALUES (?,?,?,?,?)",
+            (book_id, scope, session_id, json.dumps(state or {}), time.time()),
+        )
 
 
 # ---------------- covers ----------------
@@ -1805,13 +1903,20 @@ def vocab_list(book_id=None, since=None) -> list[dict]:
 
 
 def vocab_words_for_reader(book_id) -> list[str]:
-    """The words to highlight while reading a book: everything saved from it, plus
-    every word of its default kid's (from any book) -- a word a child is learning
-    shows up wherever they meet it again. Headwords and every printed form."""
+    """The words to highlight while reading a book: when the book has a default
+    kid, all of that kid's words across every book (plus any unassigned words on
+    this book, never another kid's); when it is a shared book (no default kid),
+    every saved word across all kids. Headwords and every printed form."""
     out = set()
     with conn() as c:
-        for r in c.execute("SELECT word, forms FROM vocab WHERE book_id=? OR kid_id="
-                           "(SELECT kid_id FROM books WHERE id=?)", (book_id, book_id)):
+        b = c.execute("SELECT kid_id FROM books WHERE id=?", (book_id,)).fetchone()
+        kid_id = b["kid_id"] if b else None
+        if kid_id is not None:
+            rows = c.execute("SELECT word, forms FROM vocab WHERE kid_id=? OR (book_id=? AND kid_id IS NULL)",
+                             (kid_id, book_id))
+        else:
+            rows = c.execute("SELECT word, forms FROM vocab")
+        for r in rows:
             out.add(r["word"])
             out.update(json.loads(r["forms"] or "null") or [])
     return sorted(out)

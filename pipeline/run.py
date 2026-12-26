@@ -296,7 +296,10 @@ def scene_members(spread: dict, cast_index: dict) -> list[dict]:
 
 
 def build_scene_prompt(spread: dict, members: list[dict], ref_members: list[dict],
-                       art_style: str, fix: str = "") -> str:
+                       art_style: str, fix: str = "", *,
+                       has_style_ref: bool = False,
+                       hero_anchor_idx: int | None = None,
+                       hero_label: str | None = None) -> str:
     char_desc = "\n".join(
         f"- {m['name']}" + (f" (RIGHT NOW: {m['state']})" if m.get("state") else "")
         + f": {m['appearance']}" for m in members)
@@ -328,11 +331,39 @@ def build_scene_prompt(spread: dict, members: list[dict], ref_members: list[dict
         prompt += ("Each character's 'RIGHT NOW' note is that specific person's state at this moment "
                    "and must be shown ONLY on them -- do not apply one person's state (e.g. being "
                    "bound) to the others, and do not apply it to everyone.\n\n")
+
+    role_lines: list[str] = []
+    idx_cursor = 1
+    if has_style_ref:
+        role_lines.append(
+            f"- image {idx_cursor} [STYLE/MEDIUM ONLY]: match this artwork's brushstrokes, "
+            "line weight, pigment texture, and shading feel ONLY. Do NOT copy its scenery, "
+            "sky, composition, or motifs, and NEVER add borders, white frames, or margins."
+        )
+        idx_cursor += 1
     if ref_members:
-        labels = ", ".join(f"image {i+1} = {m['name']}" for i, m in enumerate(ref_members))
-        prompt += (f"Reference images are attached ({labels}). Keep each one's face, hair, "
-                   "and clothing CONSISTENT with their reference image. ")
-    prompt += ("Horizontal storybook composition. Keep it warm, gentle, and "
+        labels = ", ".join(
+            f"image {idx_cursor + i} = {m['name']}" for i, m in enumerate(ref_members)
+        )
+        role_lines.append(
+            f"- {labels} [IDENTITY ONLY]: keep each subject's exact face, hair, clothing, "
+            "and proportions consistent with their neutral sheet, but relight and shade "
+            "them naturally to match this scene's atmosphere — do NOT leave flat studio "
+            "lighting or paste sharp cutout edges."
+        )
+        idx_cursor += len(ref_members)
+    if hero_anchor_idx is not None:
+        h_name = hero_label or "same setting earlier in the book"
+        role_lines.append(
+            f"- image {hero_anchor_idx} ({h_name}) [SETTING CONTINUITY ONLY]: preserve the "
+            "architectural geometry, room layout, and props of this exact location while "
+            "staging the new action and framing described above."
+        )
+    if role_lines:
+        prompt += "Attached reference images by strict role (do NOT mix roles):\n" + "\n".join(role_lines) + "\n\n"
+
+    prompt += ("Full-bleed borderless horizontal storybook composition filling every edge cleanly "
+               "(no borders, no white margins, no vignettes). Keep it warm, gentle, and "
                "child-appropriate: no blood, no graphic violence. Do NOT render any text, words, "
                "letters, captions or labels in the image unless the scene itself calls for it "
                "(e.g. a sign or book the story describes) -- never put the description into the picture.")

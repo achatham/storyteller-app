@@ -88,14 +88,18 @@ def test_reader_highlights_the_books_words_and_its_kids_words(monkeypatch, tmp_p
     server, book = setup(monkeypatch, tmp_path)
     ada = server.api_kid_add({"name": "Ada"})["id"]
     ben = server.api_kid_add({"name": "Ben"})["id"]
-    old, new, other = book("Old"), book("New"), book("Ben's")
+    old, new, other, shared = book("Old"), book("New"), book("Ben's"), book("Shared")
     server.api_vocab_add(old, {"word": "gruel", "kid_id": ada})
     server.api_vocab_add(other, {"word": "brig", "kid_id": ben})
     server.api_vocab_add(new, {"word": "cutlass"})
+    server.api_vocab_add(new, {"word": "spyglass", "kid_id": ben})
     server.api_book_kid(new, {"kid_id": ada})
     r = server.api_book_vocab(new)
     assert r["kid_id"] == ada and [k["name"] for k in r["kids"]] == ["Ada", "Ben"]
+    # Ada's book highlights all of Ada's words across books, not Ben's (even one saved in this book)
     assert sorted(r["words"]) == ["cutlass", "gruel"]
+    # A shared book (no default kid) highlights every kid's words across books
+    assert sorted(server.api_book_vocab(shared)["words"]) == ["brig", "cutlass", "gruel", "spyglass"]
 
 
 def test_deleting_kids_and_books(monkeypatch, tmp_path):

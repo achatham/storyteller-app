@@ -471,10 +471,11 @@ $("#update").onclick = async e=>{
   else { btn.textContent = "✓ Up to date"; setTimeout(()=>{ btn.innerHTML = label; }, 2000); }
 };
 $("#classic").href = "/read/" + BOOK_ID;
-$("#vocab").href = "/vocab?book=" + BOOK_ID;
-// long-press a word to save it to this book's vocabulary list
+$("#vocab").href = "/vocab";
+// long-press a word to save it to the kid's vocabulary list
 if (window.Vocab) Vocab.attach({ root: $("#flow"), bookId: BOOK_ID, getPage: bookPos });
 if (window.Vocab && Vocab.bindKidSelect) Vocab.bindKidSelect($("#vkid"));
+if (window.Vocab && Vocab.bindVocabLink) Vocab.bindVocabLink($("#vocab"));
 
 // ---- save-for-offline (stores the whole book + pictures in IndexedDB) ----
 let offBusy = false, offAbort = null;

@@ -17,9 +17,27 @@ from pathlib import Path
 from PIL import Image
 
 from pipeline import gem, costs, analyze, markup
-from pipeline.config import (STYLES, STYLE_ANATOMY, STYLE_ANATOMY_DEFAULT, PAGE_IMAGE_MODEL, ROSTER_IMAGE_MODEL,
-                             LITE_IMAGE_MODEL, MAX_REFS,
-                             ANALYZE_MODEL, WEBP_QUALITY, SCENE_MAXW)
+from pipeline.config import (
+    STYLES,
+    STYLE_ANATOMY,
+    STYLE_ANATOMY_DEFAULT,
+    PAGE_IMAGE_MODEL,
+    ROSTER_IMAGE_MODEL,
+    LITE_IMAGE_MODEL,
+    VERIFY_MODEL,
+    VERIFY_THINK,
+    MAX_REFS,
+    IMAGE_SIZE,
+    IMAGE_THINKING_LEVEL,
+    CROWD_REF_THRESHOLD,
+    CROWD_IMAGE_SIZE,
+    CROWD_THINKING_LEVEL,
+    SHEET_IMAGE_SIZE,
+    SHEET_THINKING_LEVEL,
+    ANALYZE_MODEL,
+    WEBP_QUALITY,
+    SCENE_MAXW,
+)
 
 # Debug-history candidates are review-only -> compress them harder than display art.
 DEBUG_MAXW = int(os.environ.get("STORY_DEBUG_MAXW", "960"))
@@ -65,7 +83,7 @@ from pipeline.run import (resolve_cast, scene_members, build_scene_prompt,
                           roster_digest, SCENE_CRITIQUE, SCENE_CRITIQUE_SCHEMA,
                           PASS_THRESHOLD, CRIT_SRC_CHARS,
                           SCENE_CRITIQUE_MINIMAL, SCENE_MINIMAL_SCHEMA)
-from . import db
+from . import db, style_refs
 
 SCENE_TRIES = int(os.environ.get("STORY_SCENE_TRIES", "3"))  # max image attempts per scene
 # Max times a single image's prompt is rewritten to get past a content-policy refusal
@@ -119,31 +137,124 @@ def _minimal_score(data: bytes, td: Path, style_text: str) -> dict | None:
 
 
 def _adopt_brief_fix(ctx: dict, crit: dict, state: dict, trace: dict, idx: int) -> bool:
-    """Act on the critic's "spec_error": the BRIEF asks for something the book
-    contradicts (a cloak the text calls invisible drawn as a visible sheet, clothes
-    the passage says they aren't wearing). Redrawing against that brief just
-    reproduces the error, and the critic then scores the reproduction as faithful --
-    which is how a single bad brief becomes a permanently wrong page. So swap in the
-    critic's corrected brief and redraw fresh against it.
+    """Act on the critic's "spec_error" when layer=='brief'."""
+    return apply_spec_error(
+        ctx.get("book_id") or 0, ctx, crit, state, trace, idx, persist_db=False, layers=("brief",)
+    ) == "brief"
 
-    Once per run: a second swap risks two critics trading rewrites until the tries run
-    out. Returns True when the caller should skip straight to the next attempt."""
+
+def _match_spec_entity(ctx: dict, se: dict) -> tuple[dict, dict | None, dict] | None:
+    """Find (registry_entity, registry_variant_or_None, ctx_member) referenced by a spec_error."""
+    hay = " ".join(str(se.get(k) or "") for k in ("contradiction", "suggested_fix", "entity_id", "character")).lower()
+    entities = (ctx.get("registry") or {}).get("entities") or []
+    by_id = {e.get("id"): e for e in entities}
+    for m in ctx.get("members") or []:
+        eid = m.get("entity_id", "")
+        vid = m.get("variant_id", "default")
+        base_name = (m.get("name") or eid).split(" (", 1)[0].lower()
+        if (eid and eid.lower() in hay) or (base_name and base_name in hay):
+            ent = by_id.get(eid)
+            if ent:
+                var = next((v for v in ent.get("variants") or [] if v.get("id") == vid), None)
+                return ent, var, m
+    return None
+
+
+def apply_spec_error(
+    book_id: int,
+    ctx: dict,
+    crit: dict,
+    state: dict,
+    trace: dict,
+    idx: int,
+    *,
+    persist_db: bool = True,
+    layers: tuple[str, ...] = ("brief", "character", "sheet"),
+) -> str | None:
+    """Handle all 3 spec_error root-cause layers (`brief`, `character`, `sheet`) once per layer.
+    Returns the layer applied ('brief'|'character'|'sheet') or None."""
     se = crit.get("spec_error") or {}
+    layer = (se.get("layer") or "").strip().lower()
+    if layer not in layers or layer == "none":
+        return None
     fixed = (se.get("suggested_fix") or "").strip()
-    if se.get("layer") != "brief" or not fixed or state.get("brief_fixed"):
-        return False
-    state["brief_fixed"] = True
-    print(f"[scene] page {idx}: critic reports the BRIEF contradicts the source "
-          f"({se.get('contradiction','')!r}) -- redrawing against the corrected brief",
-          flush=True)
-    ctx["page"]["brief"] = fixed                     # critique_prompt + _judge_best
-    ctx["spread"]["illustration_brief"] = fixed      # build_scene_prompt
-    trace["spec_error"] = {"layer": "brief", "contradiction": se.get("contradiction", ""),
-                           "original_brief": ctx.get("original_brief", ""),
-                           "adopted_brief": fixed}
+
+    if layer == "brief":
+        if not fixed or state.get("brief_fixed"):
+            return None
+        state["brief_fixed"] = True
+        ctx["page"]["brief"] = fixed
+        ctx["spread"]["illustration_brief"] = fixed
+        if persist_db and book_id:
+            db.update_page_brief(book_id, idx, fixed)
+        trace["spec_error"] = {
+            "layer": "brief",
+            "contradiction": se.get("contradiction", ""),
+            "original_brief": ctx.get("original_brief", ""),
+            "adopted_brief": fixed,
+        }
+        print(f"[scene] page {idx}: spec_error(brief) -- adopted fix ({se.get('contradiction', '')!r})",
+              flush=True)
+    elif layer == "character":
+        if not fixed or state.get("char_fixed"):
+            return None
+        hit = _match_spec_entity(ctx, se)
+        if not hit:
+            return None
+        ent, var, m = hit
+        if var is not None:
+            var["appearance"] = fixed
+        else:
+            ent["base_appearance"] = fixed
+        m["appearance"] = fixed
+        ctx["char_desc"] = "\n".join(
+            f"- {cm['name']}" + (f" (RIGHT NOW: {cm['state']})" if cm.get("state") else "")
+            + f": {cm['appearance']}"
+            for cm in (ctx.get("members") or [])
+        )
+        if persist_db and book_id:
+            db.save_registry(book_id, ctx["registry"])
+        state["char_fixed"] = True
+        trace["spec_error"] = {
+            "layer": "character",
+            "entity_id": m.get("entity_id"),
+            "variant_id": m.get("variant_id"),
+            "contradiction": se.get("contradiction", ""),
+            "adopted_appearance": fixed,
+        }
+        print(f"[scene] page {idx}: spec_error(character) {m.get('entity_id')} updated", flush=True)
+    elif layer == "sheet":
+        if state.get("sheet_fixed"):
+            return None
+        hit = _match_spec_entity(ctx, se)
+        if not hit:
+            return None
+        ent, var, m = hit
+        if fixed:
+            if var is not None:
+                var["sheet_prompt"] = fixed
+            else:
+                ent["base_sheet_prompt"] = fixed
+            if persist_db and book_id:
+                db.save_registry(book_id, ctx["registry"])
+        if persist_db and book_id:
+            db.delete_sheet(book_id, *sheet_key(m))
+        state["sheet_fixed"] = True
+        trace["spec_error"] = {
+            "layer": "sheet",
+            "entity_id": m.get("entity_id"),
+            "variant_id": m.get("variant_id"),
+            "contradiction": se.get("contradiction", ""),
+            "adopted_sheet_prompt": fixed,
+        }
+        print(f"[scene] page {idx}: spec_error(sheet) invalidated {sheet_key(m)}", flush=True)
+    else:
+        return None
+
     state["mode"], state["draft"], state["fix"] = "fresh", None, ""
-    state["pending_defect"] = None
-    return True
+    state["mask_bytes"] = None
+    state["pending_defect"] = ""
+    return layer
 
 
 def _verify_fix(cand, defect: str) -> dict:
@@ -151,8 +262,13 @@ def _verify_fix(cand, defect: str) -> dict:
     (Path or bytes)? Best-effort -- on any failure assume resolved (don't block on
     the checker). Shared with the bake."""
     try:
-        return gem.critique_image(cand, FIX_VERIFY.format(defect=defect),
-                                  schema=FIX_VERIFY_SCHEMA)
+        return gem.critique_image(
+            cand,
+            FIX_VERIFY.format(defect=defect),
+            schema=FIX_VERIFY_SCHEMA,
+            model=VERIFY_MODEL,
+            thinking_level=VERIFY_THINK,
+        )
     except Exception as ex:  # noqa: BLE001
         print(f"[scene] fix-verify failed: {ex}", flush=True)
         return {"resolved": True}
@@ -244,7 +360,11 @@ def _draw_sheet(prompt, refs, aspect, desc, style_text=""):
             p = prompt + (f"\n\nIMPORTANT FIX FROM LAST ATTEMPT: {fix}" if fix else "")
             cand = Path(td) / f"cand{attempt}.webp"
             try:
-                gem.generate_image(p, refs=refs, out_path=cand, aspect=aspect, model=ROSTER_IMAGE_MODEL)
+                gem.generate_image(
+                    p, refs=refs, out_path=cand, aspect=aspect,
+                    size=SHEET_IMAGE_SIZE, model=ROSTER_IMAGE_MODEL,
+                    thinking_level=SHEET_THINKING_LEVEL,
+                )
                 data = cand.read_bytes()
             except gem.ImageRefused as ex:
                 # A content-policy refusal (e.g. child-safety on a distressed-child
@@ -348,26 +468,25 @@ def generate_style_sample(style_key: str) -> bytes | None:
         return data
 
 
-def _gen_to_bytes(prompt, refs, model, aspect) -> bytes:
+def _gen_to_bytes(prompt, refs, model, aspect, size: str = IMAGE_SIZE,
+                  thinking_level: str = IMAGE_THINKING_LEVEL) -> bytes:
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "img.webp"
-        gem.generate_image(prompt, refs=refs, out_path=out, aspect=aspect, model=model)
+        gem.generate_image(prompt, refs=refs, out_path=out, aspect=aspect,
+                           size=size, model=model, thinking_level=thinking_level)
         return out.read_bytes()
 
 
+def style_medium_ref_bytes(book: dict | None) -> bytes | None:
+    """Return the curated borderless, character-free Wave 0 style specimen bytes for `book`."""
+    if not book:
+        return None
+    return style_refs.get_style_medium_ref(book.get("style") or "")
+
+
 def _style_anchor_path(book, td) -> "Path | None":
-    """A temp file holding the book's style sample image, used as a STYLE
-    reference when drawing roster sheets. Text alone under-determines the style
-    (two "oil" sheets can diverge); anchoring every sheet to one concrete sample
-    keeps them in a single look, which then carries into the scenes that reference
-    them. Generates the sample if it does not exist yet."""
-    key = book.get("style")
-    data = db.get_style_sample(key)
-    if not data:
-        try:
-            data = generate_style_sample(key)
-        except Exception:  # noqa: BLE001
-            return None
+    """A temp file holding the book's curated borderless medium reference image."""
+    data = style_anchor_bytes(book)
     if not data:
         return None
     p = Path(td) / "styleref.webp"
@@ -385,9 +504,11 @@ def _sheet_base_prompt(style_text, sheet_prompt, appearance) -> str:
             "neutral background, even lighting, no text labels.")
 
 
-_STYLE_REF_NOTE = ("Image {n} is a STYLE REFERENCE: match its artistic style, medium, "
-                   "brush/line work and colour palette EXACTLY -- but do NOT copy its "
-                   "subject or scene.")
+_STYLE_REF_NOTE = (
+    "Image {n} [STYLE/MEDIUM ONLY]: match this artwork's brushstrokes, line weight, "
+    "pigment texture, and shading feel ONLY. Do NOT copy its scenery, subjects, or "
+    "composition, and NEVER add borders or white frames."
+)
 
 
 def sheet_gen_request(member, style_text, style_ref_bytes=None, sibling_bytes=None) -> dict | None:
@@ -395,7 +516,7 @@ def sheet_gen_request(member, style_text, style_ref_bytes=None, sibling_bytes=No
     files, no DB) so the batch roster draw can assemble a JSONL batch. Mirrors the
     prompt/refs _ensure_sheet builds: a style anchor first, then (for a non-anchor
     variant) a sibling sheet of the same entity to hold identity. Returns
-    {prompt, ref_bytes, aspect, desc} or None if the member has no describable look."""
+    {prompt, ref_bytes, aspect, size, thinking_level, desc} or None."""
     appearance = member.get("appearance", "")
     sheet_prompt = member.get("sheet_prompt", "")
     if not (appearance or sheet_prompt):
@@ -408,21 +529,33 @@ def sheet_gen_request(member, style_text, style_ref_bytes=None, sibling_bytes=No
         notes.append(_STYLE_REF_NOTE.format(n=len(refs)))
     if sibling_bytes:
         refs.append(sibling_bytes)
-        notes.append(f"Image {len(refs)} shows THIS SAME character in a different outfit/moment: "
-                     "keep the SAME facial identity, hair and build; change only the "
-                     "clothing/age/form described above.")
+        notes.append(f"Image {len(refs)} [IDENTITY ONLY]: shows THIS SAME character in a different "
+                     "outfit/moment; keep the SAME facial identity, hair and build while "
+                     "rendering the new clothing/age/form described above.")
     prompt = base + ("\n\n" + " ".join(notes) if notes else "")
-    return {"prompt": prompt, "ref_bytes": refs, "aspect": aspect,
-            "desc": appearance or sheet_prompt}
+    return {
+        "prompt": prompt,
+        "ref_bytes": refs,
+        "aspect": aspect,
+        "size": SHEET_IMAGE_SIZE,
+        "thinking_level": SHEET_THINKING_LEVEL,
+        "desc": appearance or sheet_prompt,
+    }
 
 
 def style_anchor_bytes(book) -> bytes | None:
-    """The book's style-sample image bytes (generating it if needed), used as a
-    shared STYLE reference when drawing every roster sheet. None if unavailable."""
+    """The book's curated borderless medium reference bytes (generating if needed)."""
+    if not book:
+        return None
     key = book.get("style")
-    data = db.get_style_sample(key)
+    data = style_medium_ref_bytes(book)
     if data:
         return data
+    if key in STYLES:
+        try:
+            return style_refs.generate_style_medium_ref(key, save_db=True)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         return generate_style_sample(key)
     except Exception:  # noqa: BLE001
@@ -874,12 +1007,13 @@ def new_scene_state() -> dict:
     return {"mode": "fresh", "draft": None, "best": None, "best_key": None,
             "fix": "", "pending_defect": "", "escalate": False,
             "edit_instr": "", "ref_chars": [], "cands": [],
+            "mask_bytes": None,
             # safety-rewrite carry: a policy-safe prompt override (used verbatim by
             # build_round_request when set) + how many rewrites we've spent on this page.
             "safe_prompt": "", "safety_tries": 0,
-            # set once the critic's corrected brief has been adopted (see
-            # _adopt_brief_fix) so one page can't ping-pong between rewrites
-            "brief_fixed": False}
+            # set once the critic's corrected root cause has been adopted so a page
+            # cannot ping-pong between rewrites
+            "brief_fixed": False, "char_fixed": False, "sheet_fixed": False}
 
 
 def apply_verdict(state: dict, crit: dict, data: bytes, attempt: int,
@@ -991,20 +1125,47 @@ def _members_with_views(book_id, page, registry, chapter_cast):
     return spread, members, page_cast
 
 
+def _member_ref_priority(m: dict) -> tuple[int, int]:
+    """Priority order within MAX_REFS: view/setting sheets first, then cast by importance, then props."""
+    if m.get("view") or m.get("type") == "setting":
+        tier = 0
+    elif m.get("type", "character") == "character":
+        tier = 1
+    else:
+        tier = 2
+    return (tier, -int(m.get("importance", 3) or 3))
+
+
+def _primary_setting_key(members: list[dict]) -> tuple[str, str] | None:
+    """Scoped setting key `(entity_id, view)` so Wave-2 hero anchors never cross settings/views."""
+    for m in members:
+        if m.get("view") or m.get("type") == "setting":
+            return (m["entity_id"], str(m.get("view") or ""))
+    return None
+
+
+def page_gen_params(ref_count: int) -> tuple[str, str]:
+    """Return `(size, thinking_level)` — promotes >8-ref crowd scenes to CROWD_IMAGE_SIZE + medium."""
+    if ref_count > CROWD_REF_THRESHOLD:
+        return CROWD_IMAGE_SIZE, CROWD_THINKING_LEVEL
+    return IMAGE_SIZE, IMAGE_THINKING_LEVEL
+
+
 def plan_page_sheets(book_id: int, idx: int) -> list[dict]:
     """The roster sheets page `idx` will reference: the same ordered, MAX_REFS-capped
     member set build_scene_context would draw, each annotated with `view`, but WITHOUT
-    drawing anything. The batch roster unions this across all pages to know the full
-    set of sheets to generate up front. Returns [] for a missing/bad page."""
+    drawing anything."""
     page = db.get_page(book_id, idx)
     if not page:
         return []
+    book = db.get_book(book_id)
+    cap = MAX_REFS - (1 if style_medium_ref_bytes(book) else 0)
     registry = db.get_registry(book_id)
     chapter_cast = db.get_chapter_cast(book_id, page["chapter_idx"])
     _, members, _ = _members_with_views(book_id, page, registry, chapter_cast)
     plan = []
-    for m in sorted(members, key=lambda m: 0 if m.get("view") else 1):
-        if len(plan) >= MAX_REFS:
+    for m in sorted(members, key=_member_ref_priority):
+        if len(plan) >= cap:
             break
         plan.append(m)
     return plan
@@ -1075,9 +1236,10 @@ def build_scene_context(book_id: int, idx: int) -> dict:
     with tempfile.TemporaryDirectory() as td:
         style_ref = _style_anchor_path(book, td)
         style_ref_bytes = style_ref.read_bytes() if style_ref and style_ref.exists() else None
+        cap = MAX_REFS - (1 if style_ref_bytes else 0)
         ref_members, ref_bytes = [], []
-        for m in sorted(members, key=lambda m: 0 if _view(m) else 1):
-            if len(ref_members) >= MAX_REFS:
+        for m in sorted(members, key=_member_ref_priority):
+            if len(ref_members) >= cap:
                 break
             view = _view(m)
             data = (_ensure_view_sheet(book_id, m, style_text, view, style_ref=style_ref)
@@ -1114,6 +1276,7 @@ def build_scene_context(book_id: int, idx: int) -> dict:
         "relation_note": relation_note,
         "chapter_ahead": _chapter_ahead(book_id, page), "roster": roster_digest(registry),
         "style_text": style_text, "style_ref_bytes": style_ref_bytes,
+        "setting_key": _primary_setting_key(members),
     }
 
 
@@ -1183,56 +1346,110 @@ def resolve_name_sheet(ctx: dict, name: str, cache: dict):
     return res
 
 
-def build_round_request(ctx: dict, state: dict, name_cache: dict) -> dict:
+def build_round_request(ctx: dict, state: dict, name_cache: dict,
+                        hero_anchor: dict | None = None) -> dict:
     """The image-generation request for this round of one page. Returns
-    {prompt, ref_bytes, model, mode}: `ref_bytes` are the ordered reference images
-    (draft first for a revise), `model` the image model to use. Shared verbatim by
+    {prompt, ref_bytes, model, mode, size, thinking_level, ...}. Shared verbatim by
     the lazy loop and the batch bake so both build identical prompts."""
     style_text, char_desc, place_note = ctx["style_text"], ctx["char_desc"], ctx["place_note"]
     place_note += ctx.get("relation_note", "")
     if state.get("draft") is not None:
-        # REVISE (img2img): critic-authored edit_instruction; attach the sheets the
-        # critic asked for + this page's cast, budgeted to MAX_REFS incl. the draft.
+        is_masked = state.get("mask_bytes") is not None
+        sheet_cap = MAX_REFS - (2 if is_masked else 1)
         sheet_refs, seen_ent = [], set()
 
         def _add(ent, path_bytes):
-            if ent not in seen_ent and len(sheet_refs) < MAX_REFS - 1:
+            if ent not in seen_ent and len(sheet_refs) < sheet_cap:
                 seen_ent.add(ent)
                 sheet_refs.append((ent, path_bytes))
 
         labels = []
         for nm in state.get("ref_chars", []):
             got = resolve_name_sheet(ctx, nm, name_cache)
-            if got and got[0] not in seen_ent and len(sheet_refs) < MAX_REFS - 1:
+            if got and got[0] not in seen_ent and len(sheet_refs) < sheet_cap:
                 _add(got[0], got[1])
                 labels.append(nm)
         for m, data in zip(ctx["ref_members"], ctx["ref_bytes"]):
-            if m["entity_id"] not in seen_ent and len(sheet_refs) < MAX_REFS - 1:
+            if m["entity_id"] not in seen_ent and len(sheet_refs) < sheet_cap:
                 _add(m["entity_id"], data)
                 labels.append(m["name"])
-        ref_lbls = ", ".join(f"image {i + 2} = {nm}" for i, nm in enumerate(labels))
+        if is_masked:
+            ref_offset = 1
+            ref_lbls = ", ".join(f"image {i + ref_offset} = {nm} [IDENTITY ONLY]"
+                                 for i, nm in enumerate(labels))
+            prompt = (
+                f"{style_text}\n\n"
+                "Edit ONLY inside the white masked region of the base illustration, seamlessly "
+                "blending the repaired pixels with surrounding lighting, edges, and medium texture "
+                "while leaving every unmasked pixel completely untouched.\n\n"
+                f"EDIT TO APPLY: {state.get('edit_instr', '')}"
+                + (f"\n\nIdentity reference sheets ({ref_lbls}): match each named character's "
+                   "exact face, hair, clothing, and proportions, relit naturally."
+                   if ref_lbls else "")
+                + f"\n\nCharacters present:\n{char_desc}{place_note}"
+            )
+            ref_bytes = [b for _, b in sheet_refs]
+            return {
+                "prompt": prompt,
+                "ref_bytes": ref_bytes,
+                "base_image_bytes": state["draft"],
+                "mask_bytes": state["mask_bytes"],
+                "model": PAGE_IMAGE_MODEL,
+                "mode": "hard_mask_edit",
+                "size": IMAGE_SIZE,
+                "thinking_level": "medium",
+            }
+        ref_lbls = ", ".join(f"image {i + 2} = {nm} [IDENTITY ONLY]"
+                             for i, nm in enumerate(labels))
         esc_note = ("\n\nA PREVIOUS edit did NOT change the picture. You MUST actually redraw the "
                     "affected area this time -- do not return a near-identical image."
                     if state.get("escalate") else "")
         prompt = (f"{style_text}\n\nImage 1 is a DRAFT illustration to edit in place.\n\n"
                   f"{state.get('edit_instr','')}"
                   + (f"\n\nReference sheets are attached ({ref_lbls}); make each named "
-                     "character match its sheet exactly (face, build, species, clothing)."
+                     "character match its sheet exactly (face, build, species, clothing) and "
+                     "relight naturally into the scene."
                      if ref_lbls else "")
                   + esc_note
                   + f"\n\nThe people must still match:\n{char_desc}{place_note}")
         ref_bytes = [state["draft"]] + [b for _, b in sheet_refs]
-        # an escalated revise used to switch to the pro model; it now relies on the
-        # stronger instruction alone (esc_note) -- no pro for anything.
-        return {"prompt": prompt, "ref_bytes": ref_bytes, "model": PAGE_IMAGE_MODEL, "mode": "revise"}
-    # A prior attempt's prompt was refused for content policy -> use the rewritten,
-    # policy-safe prompt verbatim (it already folds in style + place). Shared by both
-    # paths: interactive sets it inline, the batch bake carries it in carry_json.
+        sz, tl = page_gen_params(len(ref_bytes))
+        if state.get("escalate"):
+            tl = "medium"
+        return {
+            "prompt": prompt, "ref_bytes": ref_bytes, "model": PAGE_IMAGE_MODEL,
+            "mode": "revise", "size": sz, "thinking_level": tl,
+        }
+
+    style_ref_bytes = ctx.get("style_ref_bytes")
+    has_style_ref = bool(style_ref_bytes) and not state.get("safe_prompt")
+    refs: list[bytes] = []
+    if has_style_ref:
+        refs.append(style_ref_bytes)
+    for b in ctx["ref_bytes"]:
+        if len(refs) >= MAX_REFS:
+            break
+        refs.append(b)
+    hero_idx: int | None = None
+    hero_label: str | None = None
+    if not state.get("safe_prompt") and hero_anchor and hero_anchor.get("bytes") and len(refs) < MAX_REFS:
+        refs.append(hero_anchor["bytes"])
+        hero_idx = len(refs)
+        hero_label = hero_anchor.get("label")
     prompt = state.get("safe_prompt") or (
-        build_scene_prompt(ctx["spread"], ctx["members"], ctx["ref_members"],
-                           style_text, fix=state.get("fix", "")) + place_note)
-    return {"prompt": prompt, "ref_bytes": list(ctx["ref_bytes"]),
-            "model": PAGE_IMAGE_MODEL, "mode": "fresh"}
+        build_scene_prompt(
+            ctx["spread"], ctx["members"], ctx["ref_members"], style_text,
+            fix=state.get("fix", ""),
+            has_style_ref=has_style_ref,
+            hero_anchor_idx=hero_idx,
+            hero_label=hero_label,
+        ) + place_note
+    )
+    sz, tl = page_gen_params(len(refs))
+    return {
+        "prompt": prompt, "ref_bytes": refs, "model": PAGE_IMAGE_MODEL,
+        "mode": "fresh", "size": sz, "thinking_level": tl,
+    }
 
 
 def critique_prompt(ctx: dict) -> str:
@@ -1327,8 +1544,20 @@ def _render_scene(book_id: int, idx: int, fast_critique: bool = False,
                 gen_ref_paths.append(gp)
             cand = Path(td) / f"cand{attempt}.webp"
             try:
-                gem.generate_image(req["prompt"], refs=gen_ref_paths, out_path=cand,
-                                   aspect="3:2", model=req["model"])
+                if mode == "hard_mask_edit" and req.get("mask_bytes") is not None:
+                    gem.hard_mask_edit(
+                        req["base_image_bytes"], req["mask_bytes"], req["prompt"],
+                        refs=gen_ref_paths or None, out_path=cand,
+                        size=req.get("size", IMAGE_SIZE),
+                        thinking_level=req.get("thinking_level", "medium"),
+                        model=req["model"],
+                    )
+                else:
+                    gem.generate_image(
+                        req["prompt"], refs=gen_ref_paths, out_path=cand, aspect="3:2",
+                        size=req.get("size", IMAGE_SIZE), model=req["model"],
+                        thinking_level=req.get("thinking_level", IMAGE_THINKING_LEVEL),
+                    )
                 data = cand.read_bytes()
             except gem.ImageRefused as ex:
                 # The image itself was blocked. A content-policy refusal (child peril,
@@ -1340,11 +1569,14 @@ def _render_scene(book_id: int, idx: int, fast_critique: bool = False,
                     state["safety_tries"] += 1
                     print(f"[scene] rewrote page {idx} prompt to pass the safety filter", flush=True)
                 state["mode"], state["draft"] = "fresh", None
+                state["mask_bytes"] = None
                 continue
             except Exception as ex:  # noqa: BLE001 -- other draw error: regenerate fresh
                 print(f"[scene] image gen failed for page {idx} attempt {attempt}: {ex}", flush=True)
                 state["mode"], state["draft"] = "fresh", None
+                state["mask_bytes"] = None
                 continue
+            state["mask_bytes"] = None
             last_cand = data
             try:
                 crit = gem.critique_image(cand, critique_prompt(ctx), refs=crit_ref_paths,
@@ -1360,7 +1592,7 @@ def _render_scene(book_id: int, idx: int, fast_critique: bool = False,
             # clear it before we trust the (fresh, stochastic) verdict
             fix_ok = True
             pending_defect = state["pending_defect"]
-            if mode == "revise" and pending_defect:
+            if mode in ("revise", "hard_mask_edit") and pending_defect:
                 v = _verify_fix(cand, pending_defect)
                 fix_ok = bool(v.get("resolved", True))
                 crit["fix_verified"] = {"defect": pending_defect, "resolved": fix_ok,
@@ -1373,10 +1605,7 @@ def _render_scene(book_id: int, idx: int, fast_critique: bool = False,
             db.scene_attempt_add(book_id, idx, gen_id, attempt, mode, req["prompt"],
                                  _compress(data, DEBUG_MAXW, DEBUG_QUALITY),
                                  json.dumps(crit), res["min"], res["avg"])
-            # "the brief is wrong" can't be fixed by redrawing against that same brief,
-            # so adopt the critic's corrected one and start over rather than spending
-            # the remaining attempts re-enforcing the error.
-            if _adopt_brief_fix(ctx, crit, state, trace, idx):
+            if apply_spec_error(book_id, ctx, crit, state, trace, idx, persist_db=True):
                 continue
             if res["done"]:
                 break

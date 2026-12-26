@@ -32,7 +32,12 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from pipeline import gem, costs
-from pipeline.config import ROSTER_IMAGE_MODEL, WEBP_QUALITY
+from pipeline.config import (
+    ROSTER_IMAGE_MODEL,
+    SHEET_IMAGE_SIZE,
+    SHEET_THINKING_LEVEL,
+    WEBP_QUALITY,
+)
 
 from . import batchjob, db, scene
 
@@ -132,8 +137,14 @@ def _draw_wave(book_id, w, wave, style_text, style_ref_bytes, use_anchor, log,
             prompt = base + (f"\n\nIMPORTANT FIX FROM LAST ATTEMPT: {s['fix']}"
                              if s["fix"] else "")
             s["_prompt"], s["_desc"] = prompt, r["desc"]
-            reqs.append({"key": k, "prompt": prompt, "ref_bytes": r["ref_bytes"],
-                         "aspect": r["aspect"]})
+            reqs.append({
+                "key": k,
+                "prompt": prompt,
+                "ref_bytes": r["ref_bytes"],
+                "aspect": r["aspect"],
+                "size": r.get("size", SHEET_IMAGE_SIZE),
+                "thinking_level": r.get("thinking_level", SHEET_THINKING_LEVEL),
+            })
         if not reqs:
             break
         results = batchjob.run_image_batch(book_id, ROSTER_ROUND, f"w{w}:gen:a{attempt}", reqs,

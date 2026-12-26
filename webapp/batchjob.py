@@ -40,8 +40,17 @@ def submit_image_batch(book_id: int, round: int, kind: str, reqs: list[dict], mo
         log(f"{tag}: reattaching {job} ({existing['state']})")
     else:
         # the whole batch is committed at submission, so cap it here, not per result
-        costs.check_budget(f"book:{book_id}",
-                           upcoming=len(reqs) * costs.cost_for(model, 0, 1120, batch=True))
+        tok_by_size = {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 8192}
+        upcoming = sum(
+            costs.cost_for(
+                model, 0, 0, batch=True,
+                image_tokens=tok_by_size.get(
+                    str(r.get("size") or r.get("image_size") or "2K").upper(), 1680
+                ),
+            )
+            for r in reqs
+        )
+        costs.check_budget(f"book:{book_id}", upcoming=upcoming)
         job = gem.batch_generate_images(reqs, model=model, display_name=display)
         db.bjob_upsert(book_id, round, kind, job, "JOB_STATE_PENDING")
         log(f"{tag}: submitted {job} ({len(reqs)} reqs, model={model})")
@@ -51,7 +60,9 @@ def submit_image_batch(book_id: int, round: int, kind: str, reqs: list[dict], mo
 
 
 def collect_image_batch(book_id: int, round: int, kind: str, job: str, model: str,
-                        log=print) -> dict | None:
+                        log=print, size_hints: dict[str, str] | None = None,
+                        preserve_alpha: bool = False,
+                        preserve_alpha_keys: set[str] | None = None) -> dict | None:
     """Wait for a submitted image batch and return {key: bytes | gem.ImageRefused | None}
     (see gem.batch_image_results), or None if the job ended in a non-success state
     (the caller retries next step). Mirrors the job state into batch_jobs as it polls."""
@@ -60,15 +71,25 @@ def collect_image_batch(book_id: int, round: int, kind: str, job: str, model: st
     if st != gem.BATCH_DONE:
         log(f"{tag}: {st}")
         return None
-    return gem.batch_image_results(job, model)
+    return gem.batch_image_results(
+        job, model, size_hints=size_hints,
+        preserve_alpha=preserve_alpha, preserve_alpha_keys=preserve_alpha_keys,
+    )
 
 
 def run_image_batch(book_id: int, round: int, kind: str, reqs: list[dict], model: str,
-                    display: str, log=print) -> dict | None:
+                    display: str, log=print, preserve_alpha: bool = False) -> dict | None:
     """Submit (or reattach) one image batch and wait for its results -- the one-model
     case. See submit_image_batch / collect_image_batch."""
     job = submit_image_batch(book_id, round, kind, reqs, model, display, log)
-    return collect_image_batch(book_id, round, kind, job, model, log)
+    size_hints = {
+        str(r["key"]): str(r.get("size") or r.get("image_size") or "")
+        for r in reqs if r.get("size") or r.get("image_size")
+    }
+    return collect_image_batch(
+        book_id, round, kind, job, model, log,
+        size_hints=size_hints or None, preserve_alpha=preserve_alpha,
+    )
 
 
 # Interactive text calls (critique / verify / judge) issued by the batched drawers

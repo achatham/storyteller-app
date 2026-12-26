@@ -230,20 +230,14 @@ if STYLE not in STYLES:
 ART_STYLE = STYLES[STYLE]
 
 # ---- image models + output resolution ----
-# Image models by role. Everything automatic draws with the cheap "flash" model: page
-# scenes, roster reference sheets, the revise escalation and the cover. The "pro"
-# model is retired (2026-09-05): at 2x the price it was only ever used for the
-# escalation and the cover, and the batch roster + critic/reroll keeps sheet quality
-# good enough without it. SHEET_IMAGE_MODEL is kept as a role name (escalation, cover,
-# the legacy pipeline/sheets.py) so it can still be pointed elsewhere via env.
-PAGE_IMAGE_MODEL = os.environ.get("STORY_PAGE_IMAGE_MODEL", "gemini-3.1-flash-image")
+# Image models by role. Defaults use Nano Banana 3 (gemini-nano-banana-3):
+# half the image output token rate of NB2 ($30/1M vs $60/1M), up to 14 refs,
+# native object segmentation + hard-mask editing, and configurable thinking.
+PAGE_IMAGE_MODEL = os.environ.get("STORY_PAGE_IMAGE_MODEL", "gemini-nano-banana-3")
 SHEET_IMAGE_MODEL = os.environ.get("STORY_SHEET_IMAGE_MODEL", PAGE_IMAGE_MODEL)
 ROSTER_IMAGE_MODEL = os.environ.get("STORY_ROSTER_IMAGE_MODEL", PAGE_IMAGE_MODEL)
 COVER_IMAGE_MODEL = os.environ.get("STORY_COVER_IMAGE_MODEL", SHEET_IMAGE_MODEL)
-# "Nano Banana Lite": the cheapest/fastest image model. A manual roster-sheet TWEAK
-# (img2img correction in the roster editor) always uses it -- the current sheet is
-# the reference, so the edit is easy and the price should match.
-LITE_IMAGE_MODEL = os.environ.get("STORY_LITE_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
+LITE_IMAGE_MODEL = os.environ.get("STORY_LITE_IMAGE_MODEL", PAGE_IMAGE_MODEL)
 # general default (used when a caller doesn't specify) = the page model
 IMAGE_MODEL = os.environ.get("STORY_IMAGE_MODEL", PAGE_IMAGE_MODEL)
 # Every text step runs on Gemini Helium (2026-12-18): one model for the bulk
@@ -267,7 +261,12 @@ REGISTRY_MODEL = os.environ.get("STORY_REGISTRY_MODEL", STRONG_TEXT_MODEL)
 # looks across the whole book) is the reasoning-heaviest text step, so run it at
 # a raised thinking level (Gemini 3: minimal|low|medium|high; default medium).
 REGISTRY_THINK = os.environ.get("STORY_REGISTRY_THINK", "high")
-CRITIQUE_MODEL = os.environ.get("STORY_CRITIQUE_MODEL", TEXT_MODEL)
+# Bulk scene/sheet critique and FIX_VERIFY run on 3.8-flash at medium thinking:
+# ~4-5x cheaper than Hydrogen while avoiding low-thinking finger-count misses.
+CRITIQUE_MODEL = os.environ.get("STORY_CRITIQUE_MODEL", "gemini-3.8-flash")
+CRITIQUE_THINK = os.environ.get("STORY_CRITIQUE_THINK", "medium")
+VERIFY_MODEL = os.environ.get("STORY_VERIFY_MODEL", CRITIQUE_MODEL)
+VERIFY_THINK = os.environ.get("STORY_VERIFY_THINK", "medium")
 CHAPTER_MODEL = os.environ.get("STORY_CHAPTER_MODEL", TEXT_MODEL)
 # Tagging which recurring settings/props appear on each page is a narrow,
 # low-stakes classification; a cheap model (gemini-3.5-flash-lite) is fine via env.
@@ -290,10 +289,21 @@ LEMMA_MODEL = os.environ.get("STORY_LEMMA_MODEL", "gemini-3.5-flash-lite")
 ROSTER_REVIEW_MODEL = os.environ.get("STORY_ROSTER_REVIEW_MODEL", STRONG_TEXT_MODEL)
 # The continuity review (webapp/continuity) judges five pages' pictures as a sequence.
 CONTINUITY_MODEL = os.environ.get("STORY_CONTINUITY_MODEL", STRONG_TEXT_MODEL)
-MAX_REFS = int(os.environ.get("STORY_MAX_REFS", "8"))
-# Gemini image_size is a discrete enum: "1K", "2K", "4K". Each step doubles
-# each dimension. "1K" (~1280px long edge) keeps files small for remote loading.
-IMAGE_SIZE = os.environ.get("STORY_IMAGE_SIZE", "1K")
+# Agent harness (google-antigravity) for editorial directors, triage & interactive chat.
+AGENT_HARNESS = os.environ.get("STORY_AGENT_HARNESS", "1") != "0"
+AGENT_MODEL = os.environ.get("STORY_AGENT_MODEL", STRONG_TEXT_MODEL)
+AGENT_SESSIONS_DIR = Path(os.environ.get("STORY_AGENT_SESSIONS", str(ROOT / "output" / "agent_sessions")))
+MAX_REFS = int(os.environ.get("STORY_MAX_REFS", "14"))
+# Gemini image_size is a discrete enum: "1K", "2K", "4K". NB3 2K minimal achieves
+# ~83% first-pass acceptance (sweeping 1K 11-1 in blind A/B) for ~$0.035 batch,
+# and downscales cleanly to SCENE_MAXW=1152 for crisp tablet/reader storage.
+IMAGE_SIZE = os.environ.get("STORY_IMAGE_SIZE", "2K")
+IMAGE_THINKING_LEVEL = os.environ.get("STORY_IMAGE_THINKING_LEVEL", "minimal")
+CROWD_REF_THRESHOLD = int(os.environ.get("STORY_CROWD_REF_THRESHOLD", "8"))
+CROWD_IMAGE_SIZE = os.environ.get("STORY_CROWD_IMAGE_SIZE", "2K")
+CROWD_THINKING_LEVEL = os.environ.get("STORY_CROWD_THINKING_LEVEL", "medium")
+SHEET_IMAGE_SIZE = os.environ.get("STORY_SHEET_IMAGE_SIZE", "1K")
+SHEET_THINKING_LEVEL = os.environ.get("STORY_SHEET_THINKING_LEVEL", "minimal")
 
 # WebP encode quality (lossy) for stored art, and the max display width a scene is
 # downscaled to before storage. Generation is ~1264px wide; ~1152 stays crisp on a

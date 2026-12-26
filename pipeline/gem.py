@@ -22,20 +22,78 @@ from google import genai
 from google.genai import types
 
 from . import costs
-from .config import IMAGE_SIZE, IMAGE_MODEL, TEXT_MODEL, CRITIQUE_MODEL, WEBP_QUALITY
+from .config import (
+    IMAGE_SIZE,
+    IMAGE_MODEL,
+    IMAGE_THINKING_LEVEL,
+    TEXT_MODEL,
+    CRITIQUE_MODEL,
+    CRITIQUE_THINK,
+    WEBP_QUALITY,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
+_V1BETA_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_IMAGE_TOKENS_BY_SIZE = {"1K": 1120, "2K": 1680, "4K": 3780, "8K": 8192}
 
 
-def _record_usage(resp, model: str, kind: str, images: int = 0, batch: bool = False):
+def _supports_thinking(model: str) -> bool:
+    norm = (model or "").removeprefix("models/")
+    return norm not in ("gemini-3-pro-image", "gemini-2.5-flash-image")
+
+
+def _extract_usage_counts(resp, images: int = 0, size_hint: str | None = None) -> tuple[int, int, int, int, int]:
+    """Return (input_tokens, text_output_tokens, thought_tokens, image_tokens, total_tokens)."""
+    u = getattr(resp, "usage_metadata", None)
+    if not u:
+        return 0, 0, 0, 0, 0
+    pin = int(getattr(u, "prompt_token_count", 0) or 0)
+    cand = int(getattr(u, "candidates_token_count", 0) or 0)
+    thought = int(getattr(u, "thoughts_token_count", 0) or 0)
+    tot = int(getattr(u, "total_token_count", 0) or 0)
+
+    text_out = 0
+    img_tok = 0
+    details = getattr(u, "candidates_tokens_details", None) or []
+    for entry in details:
+        if isinstance(entry, dict):
+            mod = str(entry.get("modality") or "").upper()
+            toks = int(entry.get("token_count") or entry.get("tokenCount") or 0)
+        else:
+            mod = str(getattr(entry, "modality", "") or "").upper()
+            toks = int(getattr(entry, "token_count", 0) or getattr(entry, "tokenCount", 0) or 0)
+        if "IMAGE" in mod:
+            img_tok += toks
+        elif "TEXT" in mod:
+            text_out += toks
+
+    if images > 0:
+        if not details and cand > 0:
+            est = _IMAGE_TOKENS_BY_SIZE.get(str(size_hint or "1K").upper(), 1120) * images
+            img_tok = min(cand, est)
+            text_out = max(0, cand - img_tok)
+        elif cand > img_tok:
+            # NB3 generateContent transparent/segmentation calls can omit TEXT in
+            # candidatesTokensDetails even though candidatesTokenCount exceeds image_tokens.
+            text_out = max(text_out, cand - img_tok)
+    else:
+        text_out = max(text_out, cand - img_tok) if details else cand
+
+    total = tot or (pin + text_out + thought + img_tok)
+    return pin, text_out, thought, img_tok, total
+
+
+def _record_usage(resp, model: str, kind: str, images: int = 0, batch: bool = False,
+                  size_hint: str | None = None):
     """Log one call's token usage + cost to the cumulative SQLite DB. Never let
     accounting break a generation. batch=True prices at the 50% Batch-API rate."""
     try:
-        u = getattr(resp, "usage_metadata", None)
-        pin = (getattr(u, "prompt_token_count", 0) or 0) if u else 0
-        pout = (getattr(u, "candidates_token_count", 0) or 0) if u else 0
-        tot = (getattr(u, "total_token_count", 0) or 0) if u else 0
-        costs.record(model, kind, pin, pout, tot or (pin + pout), images=images, batch=batch)
+        pin, pout, thought, img_tok, tot = _extract_usage_counts(
+            resp, images=images, size_hint=size_hint)
+        costs.record(
+            model, kind, pin, pout, tot, images=images, batch=batch,
+            thought_tokens=thought, image_tokens=img_tok,
+        )
     except costs.BudgetExceeded:
         # This is an intentional safety stop, not an accounting problem. Let the
         # caller fail the job before it makes further paid requests.
@@ -241,43 +299,284 @@ def text_json(prompt: str, schema: dict | None = None, model: str = TEXT_MODEL,
     return _retry(_go, tries=tries, what="text_json")
 
 
-def generate_image(prompt: str, refs: list[Path] | None = None, out_path: Path | None = None,
-                   aspect: str = "3:2", size: str = IMAGE_SIZE,
-                   model: str = IMAGE_MODEL) -> Path | None:
-    """Generate one image with `model`. `refs` are reference images (sheets)."""
+def _detect_mime(raw: bytes, hint: str | None = None) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if hint:
+        return {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp"}.get(Path(hint).suffix.lower(), "image/png")
+    return "image/png"
+
+
+def _load_image_bytes(src, force_png: bool = False) -> tuple[bytes, str]:
+    """Read image bytes and MIME type from Path, str, bytes, or PIL Image."""
+    from PIL import Image, ImageOps
+    if isinstance(src, Image.Image):
+        im = ImageOps.exif_transpose(src)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+    if isinstance(src, (bytes, bytearray)):
+        raw = bytes(src)
+        mime = _detect_mime(raw)
+        if force_png and mime != "image/png":
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue(), "image/png"
+        return raw, mime
+    p = Path(src)
+    raw = p.read_bytes()
+    mime = _detect_mime(raw, str(p))
+    if force_png and mime != "image/png":
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+    return raw, mime
+
+
+def _rest_image_part(src, image_metadata: dict | None = None,
+                     force_png: bool = False) -> dict:
+    raw, mime = _load_image_bytes(src, force_png=force_png)
+    part: dict = {
+        "inlineData": {
+            "mimeType": mime,
+            "data": base64.b64encode(raw).decode("ascii"),
+        }
+    }
+    if image_metadata:
+        part["imageMetadata"] = image_metadata
+    return part
+
+
+def _prepare_mask_png(base_image, mask_image) -> tuple[bytes, bytes]:
+    """Return (base_png_bytes, binary_mask_png_bytes) aligned to `base_image`."""
     from PIL import Image
+    base_raw, _ = _load_image_bytes(base_image, force_png=True)
+    base_im = Image.open(io.BytesIO(base_raw))
+    mask_raw, _ = _load_image_bytes(mask_image, force_png=True)
+    mask_im = Image.open(io.BytesIO(mask_raw)).convert("L")
+    if mask_im.size != base_im.size:
+        mask_im = mask_im.resize(base_im.size, Image.Resampling.NEAREST)
+    mbuf = io.BytesIO()
+    mask_im.point(lambda v: 255 if v > 127 else 0).save(mbuf, "PNG")
+    return base_raw, mbuf.getvalue()
+
+
+def _build_rest_request(*, prompt: str = "", refs: list | None = None,
+                        aspect: str | None = "3:2", size: str = IMAGE_SIZE,
+                        model: str = IMAGE_MODEL,
+                        thinking_level: str | None = IMAGE_THINKING_LEVEL,
+                        background: str | None = None, task: str | None = None,
+                        base_image=None, mask_image=None,
+                        response_modalities: list[str] | None = None,
+                        system_instruction: str | None = None) -> dict:
+    """Build one v1beta generateContent/batch request body supporting NB3 fields."""
+    if mask_image is not None and base_image is None:
+        raise ValueError("mask_image requires base_image")
+    task_up = str(task or "").upper()
+    parts: list[dict] = []
+    if base_image is not None and mask_image is not None:
+        base_raw, mask_raw = _prepare_mask_png(base_image, mask_image)
+        parts.append(_rest_image_part(
+            base_raw, image_metadata={"referenceType": "BASE_IMAGE"}, force_png=True))
+        parts.append(_rest_image_part(
+            mask_raw, image_metadata={"referenceType": "MASK"}, force_png=True))
+    elif base_image is not None:
+        parts.append(_rest_image_part(base_image))
+    if prompt and task_up != "UPSCALE":
+        parts.append({"text": prompt})
+    for r in (refs or []):
+        parts.append(_rest_image_part(r))
+
+    img_cfg: dict = {"imageSize": str(size).upper()}
+    if aspect and task_up != "UPSCALE":
+        img_cfg["aspectRatio"] = aspect
+    if background and str(background).lower() != "auto":
+        img_cfg["background"] = str(background).upper()
+    if task_up:
+        img_cfg["task"] = task_up
+
+    gen_cfg: dict = {
+        "responseModalities": response_modalities
+        or (["IMAGE"] if task_up == "UPSCALE" else ["TEXT", "IMAGE"]),
+        "imageConfig": img_cfg,
+    }
+    if thinking_level and _supports_thinking(model) and task_up != "UPSCALE":
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": str(thinking_level).upper()}
+
+    req_body: dict = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": gen_cfg,
+    }
+    if system_instruction:
+        req_body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+    return req_body
+
+
+class _NonRetryableError(RuntimeError):
+    """Raised on 4xx client errors from REST API so retry aborts cleanly."""
+
+
+def _rest_generate_content(req_body: dict, model: str = IMAGE_MODEL,
+                           kind: str = "image", images: int = 1,
+                           size_hint: str | None = None,
+                           timeout_s: float = 300.0):
+    """Direct v1beta :generateContent REST caller for NB3 fields not yet in
+    google-genai's strict pydantic schema (background, task, imageMetadata)."""
+    import httpx
+    norm_model = model.removeprefix("models/")
+    url = f"{_V1BETA_BASE}/models/{norm_model}:generateContent"
+    headers = {
+        "x-goog-api-key": os.environ.get("GEMINI_API_KEY") or "",
+        "Content-Type": "application/json",
+    }
+
+    def _go():
+        with httpx.Client(timeout=timeout_s) as hc:
+            r = hc.post(url, headers=headers, json=req_body)
+        if r.status_code == 200:
+            resp = BatchResponse(r.json())
+            _record_usage(resp, model, kind, images=images, size_hint=size_hint)
+            return resp
+        if 400 <= r.status_code < 500 and r.status_code != 429:
+            raise _NonRetryableError(f"HTTP {r.status_code}: {r.text[:400]}")
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:400]}")
+
+    last = None
+    for attempt in range(4):
+        try:
+            return _go()
+        except (_NonRetryableError, costs.BudgetExceeded):
+            raise
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt == 3:
+                break
+            time.sleep(4.0 * (2 ** attempt))
+    raise last
+
+
+def _save_or_return_image(resp, out_path: Path | None = None,
+                          as_bytes: bool = False, preserve_alpha: bool = False):
+    """Extract first inline image from SDK or REST response."""
+    from PIL import Image
+    for part in (resp.parts or []):
+        if getattr(part, "inline_data", None) is None:
+            continue
+        if out_path is None and not as_bytes and hasattr(part, "as_image"):
+            return part.as_image()
+        pil = Image.open(io.BytesIO(part.inline_data.data))
+        if as_bytes:
+            buf = io.BytesIO()
+            if preserve_alpha:
+                pil.convert("RGBA").save(buf, "PNG")
+            else:
+                pil.convert("RGB").save(buf, "WEBP", quality=WEBP_QUALITY, method=6)
+            return buf.getvalue()
+        if out_path is None:
+            return pil
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.suffix.lower() == ".webp":
+            mode_img = pil.convert("RGBA") if preserve_alpha else pil.convert("RGB")
+            mode_img.save(str(out_path), "WEBP", quality=WEBP_QUALITY, method=6)
+        else:
+            out_img = pil.convert("RGBA") if (preserve_alpha and out_path.suffix.lower() == ".png") else pil
+            out_img.save(str(out_path))
+        return out_path
+    raise ImageRefused(_block_reason(resp))
+
+
+def generate_image(prompt: str, refs: list[Path] | None = None, out_path: Path | None = None,
+                   aspect: str | None = "3:2", size: str = IMAGE_SIZE,
+                   model: str = IMAGE_MODEL, thinking_level: str | None = IMAGE_THINKING_LEVEL,
+                   background: str | None = None, task: str | None = None,
+                   base_image=None, mask_image=None,
+                   preserve_alpha: bool = False) -> Path | None:
+    """Generate or edit one image with `model`. `refs` are reference images (sheets).
+    Uses direct v1beta REST when NB3-only fields (`background`, `task`, `base_image`,
+    `mask_image`) are supplied, and the SDK otherwise."""
+    from PIL import Image
+    uses_rest = any(x is not None for x in (background, task, base_image, mask_image))
+    if uses_rest:
+        req_body = _build_rest_request(
+            prompt=prompt, refs=refs, aspect=aspect, size=size, model=model,
+            thinking_level=thinking_level, background=background, task=task,
+            base_image=base_image, mask_image=mask_image,
+        )
+        resp = _rest_generate_content(req_body, model=model, kind="image", images=1, size_hint=size)
+        return _save_or_return_image(resp, out_path=out_path, preserve_alpha=preserve_alpha)
+
     contents: list = [prompt]
     for r in (refs or []):
-        contents.append(Image.open(r))
-    cfg = types.GenerateContentConfig(
-        response_modalities=["TEXT", "IMAGE"],
-        image_config=types.ImageConfig(aspect_ratio=aspect, image_size=size),
-    )
+        contents.append(_pil(r) if isinstance(r, (bytes, bytearray)) else Image.open(r))
+    img_kwargs = {"image_size": size}
+    if aspect:
+        img_kwargs["aspect_ratio"] = aspect
+    cfg_kwargs: dict = {
+        "response_modalities": ["TEXT", "IMAGE"],
+        "image_config": types.ImageConfig(**img_kwargs),
+    }
+    if thinking_level and _supports_thinking(model):
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+    cfg = types.GenerateContentConfig(**cfg_kwargs)
 
     def _go():
         resp = _client.models.generate_content(model=model, contents=contents, config=cfg)
-        _record_usage(resp, model, "image", images=1)
+        _record_usage(resp, model, "image", images=1, size_hint=size)
         return resp
 
     resp = _retry(_go, what="generate_image")
-    import io
-    for part in (resp.parts or []):   # .parts is None on a blocked/empty response
-        if part.inline_data is not None:
-            if out_path is None:
-                return part.as_image()
-            pil = Image.open(io.BytesIO(part.inline_data.data))
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            if out_path.suffix.lower() == ".webp":
-                pil.convert("RGB").save(str(out_path), "WEBP", quality=WEBP_QUALITY, method=6)
-            else:
-                pil.save(str(out_path))
-            return out_path
-    # No image part came back: an empty or safety-blocked response (e.g. a child-safety
-    # IMAGE_SAFETY block on a distressed-child subject). Raise a clear, catchable typed
-    # error naming the reason -- callers rewrite the prompt (policy refusal) or
-    # regenerate (transient) next attempt -- rather than iterating None (the cryptic
-    # "'NoneType' object is not iterable") or returning a path to an unwritten file.
-    raise ImageRefused(_block_reason(resp))
+    return _save_or_return_image(resp, out_path=out_path, preserve_alpha=preserve_alpha)
+
+
+def segment_object(image, target_prompt: str, aspect: str | None = None,
+                   out_path: Path | None = None, size: str = "1K",
+                   thinking_level: str | None = "medium",
+                   model: str = IMAGE_MODEL) -> bytes | Path:
+    """Segment object(s) from `image` onto a transparent RGBA PNG (returns PNG bytes or Path)."""
+    req_body = _build_rest_request(
+        prompt=target_prompt, base_image=image, aspect=aspect, size=size,
+        model=model, thinking_level=thinking_level, background="TRANSPARENT",
+    )
+    resp = _rest_generate_content(req_body, model=model, kind="image", images=1, size_hint=size)
+    if out_path is not None:
+        return _save_or_return_image(resp, out_path=out_path, preserve_alpha=True)
+    return _save_or_return_image(resp, as_bytes=True, preserve_alpha=True)
+
+
+def hard_mask_edit(base_image, mask_image, prompt: str, refs: list | None = None,
+                   out_path: Path | None = None, size: str = IMAGE_SIZE,
+                   thinking_level: str | None = "medium",
+                   model: str = IMAGE_MODEL) -> bytes | Path:
+    """In-place hard-mask edit: modify ONLY white (>127) mask pixels of `base_image`."""
+    req_body = _build_rest_request(
+        prompt=prompt, refs=refs, aspect=None, size=size, model=model,
+        thinking_level=thinking_level, base_image=base_image, mask_image=mask_image,
+    )
+    resp = _rest_generate_content(req_body, model=model, kind="image", images=1, size_hint=size)
+    if out_path is not None:
+        return _save_or_return_image(resp, out_path=out_path, preserve_alpha=False)
+    return _save_or_return_image(resp, as_bytes=True, preserve_alpha=False)
+
+
+def upscale_image(image, target_size: str = "4K", out_path: Path | None = None,
+                  model: str = IMAGE_MODEL) -> bytes | Path:
+    """Direct NB3 image upsampling (`task='UPSCALE'`). No text prompt or aspect_ratio."""
+    req_body = _build_rest_request(
+        prompt="", refs=[image], aspect=None, size=target_size, model=model,
+        thinking_level=None, task="UPSCALE", response_modalities=["IMAGE"],
+    )
+    resp = _rest_generate_content(
+        req_body, model=model, kind="image", images=1, size_hint=target_size)
+    if out_path is not None:
+        return _save_or_return_image(resp, out_path=out_path, preserve_alpha=False)
+    return _save_or_return_image(resp, as_bytes=True, preserve_alpha=False)
 
 
 def _pil(src):
@@ -289,7 +588,8 @@ def _pil(src):
 def critique_image(image, brief: str, refs: list | None = None,
                    ref_labels: list[str] | None = None, schema: dict | None = None,
                    model: str = CRITIQUE_MODEL, tries: int = 4,
-                   lite_brief: str | None = None) -> dict:
+                   lite_brief: str | None = None,
+                   thinking_level: str | None = CRITIQUE_THINK) -> dict:
     """Vision-model critique of a generated image against its brief. `image` and each
     of `refs` may be a Path or raw bytes (the bake holds candidates in memory).
 
@@ -308,11 +608,14 @@ def critique_image(image, brief: str, refs: list | None = None,
          imagery, are what trip Gemini's PROHIBITED_CONTENT child-safety filter, so
          this tier reliably gets a score for a page the full prompt won't grade
          (at the cost of spoiler/detail grounding). Only used if `lite_brief` given."""
-    cfg = types.GenerateContentConfig(
+    cfg_kwargs: dict = dict(
         response_mime_type="application/json",
         response_schema=schema,
         temperature=0.3,
     )
+    if thinking_level and _supports_thinking(model):
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+    cfg = types.GenerateContentConfig(**cfg_kwargs)
 
     def _build(use_refs: bool, text: str = brief) -> list:
         contents = [text]
@@ -372,7 +675,7 @@ def judge_images(images: list, prompt: str, schema: dict | None = None,
 
 
 def vision_json(contents: list, schema: dict | None = None, model: str = CRITIQUE_MODEL,
-                thinking_level: str | None = None, kind: str = "critique",
+                thinking_level: str | None = CRITIQUE_THINK, kind: str = "critique",
                 temperature: float = 0.3) -> dict:
     """A structured-JSON call over an arbitrary sequence of text and image parts
     (`contents` = strs and image BYTES, in order). The general form of critique_image /
@@ -381,7 +684,7 @@ def vision_json(contents: list, schema: dict | None = None, model: str = CRITIQU
     parts = [_pil(c) if isinstance(c, (bytes, bytearray)) else c for c in contents]
     kwargs = dict(response_mime_type="application/json", response_schema=schema,
                   temperature=temperature)
-    if thinking_level:
+    if thinking_level and _supports_thinking(model):
         kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
     cfg = types.GenerateContentConfig(**kwargs)
 
@@ -408,28 +711,49 @@ BATCH_TERMINAL = {"JOB_STATE_SUCCEEDED", "JOB_STATE_FAILED",
                   "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"}
 
 
-def _image_part(data: bytes) -> dict:
-    return {"inline_data": {"mime_type": "image/webp",
-                            "data": base64.b64encode(bytes(data)).decode("ascii")}}
+def _image_part(data: bytes, image_metadata: dict | None = None,
+                force_png: bool = False) -> dict:
+    return _rest_image_part(data, image_metadata=image_metadata, force_png=force_png)
+
+
+def _batch_request_entry(r: dict, model: str) -> dict:
+    """Build one JSONL line {"key", "request"} for batchGenerateContent."""
+    base_src = r.get("base_image_bytes") if r.get("base_image_bytes") is not None else r.get("base_image")
+    mask_src = r.get("mask_bytes") if r.get("mask_bytes") is not None else r.get("mask_image")
+    refs = r.get("ref_bytes") if r.get("ref_bytes") is not None else r.get("refs")
+    tlevel = r["thinking_level"] if "thinking_level" in r else IMAGE_THINKING_LEVEL
+    aspect = r.get("aspect_ratio") if "aspect_ratio" in r else r.get("aspect", "3:2")
+    size = str(r.get("size") or r.get("image_size") or IMAGE_SIZE).upper()
+    req_body = _build_rest_request(
+        prompt=r.get("prompt") or "",
+        refs=refs,
+        aspect=aspect,
+        size=size,
+        model=model,
+        thinking_level=tlevel,
+        background=r.get("background"),
+        task=r.get("task"),
+        base_image=base_src,
+        mask_image=mask_src,
+        response_modalities=r.get("response_modalities"),
+        system_instruction=r.get("system_instruction"),
+    )
+    return {"key": str(r["key"]), "request": req_body}
 
 
 def batch_generate_images(requests: list[dict], model: str,
                           display_name: str = "storyteller-batch") -> str:
-    """Submit one image-generation batch and return its job name. Each request is
-        {"key": str, "prompt": str, "ref_bytes": [webp bytes...], "aspect": "3:2"}
-    -- the same inputs generate_image takes. Uploaded as a JSONL file so a whole
-    book of inline reference images is not capped by a request-size limit."""
+    """Submit one image-generation batch and return its job name. Each request accepts
+        {"key": str, "prompt": str, "ref_bytes": [...], "aspect": "3:2",
+         "size": "2K", "thinking_level": "minimal", "background": ..., "task": ...,
+         "base_image_bytes": ..., "mask_bytes": ...}
+    Uploaded as a JSONL file so a whole book of inline reference images is not capped
+    by a request-size limit."""
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False,
                                      encoding="utf-8") as tf:
         path = tf.name
         for r in requests:
-            parts = [{"text": r["prompt"]}] + [_image_part(b) for b in r.get("ref_bytes") or []]
-            cfg = {"response_modalities": ["TEXT", "IMAGE"],
-                   "image_config": {"aspect_ratio": r.get("aspect", "3:2"),
-                                    "image_size": IMAGE_SIZE}}
-            line = {"key": str(r["key"]),
-                    "request": {"contents": [{"parts": parts}], "generation_config": cfg}}
-            tf.write(json.dumps(line) + "\n")
+            tf.write(json.dumps(_batch_request_entry(r, model)) + "\n")
 
     def _go():
         f = _client.files.upload(file=path, config={"mime_type": "jsonl"})
@@ -502,7 +826,11 @@ class _Usage:
         self.prompt_token_count = u.get("promptTokenCount") or u.get("prompt_token_count") or 0
         self.candidates_token_count = (u.get("candidatesTokenCount")
                                        or u.get("candidates_token_count") or 0)
+        self.thoughts_token_count = (u.get("thoughtsTokenCount")
+                                     or u.get("thoughts_token_count") or 0)
         self.total_token_count = u.get("totalTokenCount") or u.get("total_token_count") or 0
+        self.candidates_tokens_details = (u.get("candidatesTokensDetails")
+                                          or u.get("candidates_tokens_details") or [])
 
 
 class BatchResponse:
@@ -568,21 +896,28 @@ def _batch_responses(job_name: str) -> dict:
     return out
 
 
-def _response_image_bytes(resp, quality: int = WEBP_QUALITY) -> bytes | None:
-    """The first inline image of a response as WebP bytes (the encoding
-    generate_image uses), or None if it carries no image."""
+def _response_image_bytes(resp, quality: int = WEBP_QUALITY,
+                          preserve_alpha: bool = False) -> bytes | None:
+    """The first inline image of a response as WebP bytes (or RGBA PNG bytes when
+    `preserve_alpha=True`), or None if it carries no image."""
     from PIL import Image
     for part in resp.parts or []:
         if getattr(part, "inline_data", None) is not None:
-            pil = Image.open(io.BytesIO(part.inline_data.data)).convert("RGB")
+            pil = Image.open(io.BytesIO(part.inline_data.data))
             buf = io.BytesIO()
-            pil.save(buf, "WEBP", quality=quality, method=6)
+            if preserve_alpha:
+                pil.convert("RGBA").save(buf, "PNG")
+            else:
+                pil.convert("RGB").save(buf, "WEBP", quality=quality, method=6)
             return buf.getvalue()
     return None
 
 
-def batch_image_results(job_name: str, model: str) -> dict:
-    """Collect a SUCCEEDED image batch: {key: webp bytes | ImageRefused | None}.
+def batch_image_results(job_name: str, model: str,
+                        size_hints: dict[str, str] | None = None,
+                        preserve_alpha: bool = False,
+                        preserve_alpha_keys: set[str] | None = None) -> dict:
+    """Collect a SUCCEEDED image batch: {key: webp/png bytes | ImageRefused | None}.
     bytes = the generated image; an ImageRefused instance (not raised) = the model
     answered but produced no image, carrying the block reason so the caller can
     rewrite a policy-refused prompt exactly as it does for generate_image; None =
@@ -592,7 +927,9 @@ def batch_image_results(job_name: str, model: str) -> dict:
         if resp is None:
             out[key] = None
             continue
-        _record_usage(resp, model, "image", images=1, batch=True)
-        img = _response_image_bytes(resp)
+        sh = (size_hints or {}).get(str(key))
+        _record_usage(resp, model, "image", images=1, batch=True, size_hint=sh)
+        alpha = preserve_alpha or bool(preserve_alpha_keys and str(key) in preserve_alpha_keys)
+        img = _response_image_bytes(resp, preserve_alpha=alpha)
         out[key] = img if img else ImageRefused(_block_reason(resp))
     return out

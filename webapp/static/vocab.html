@@ -26,12 +26,7 @@
   .seg button.on { background:var(--accent); color:#fff; }
   select { font:inherit; font-size:.9rem; padding:8px; border:1px solid var(--line); border-radius:10px;
            background:var(--panel); color:var(--ink); max-width:100%; }
-  .hint { font-family:system-ui,sans-serif; font-size:.8rem; color:var(--muted); margin:6px 0 0; }
-  .book { display:flex; align-items:baseline; gap:10px; margin:24px 0 8px; }
-  .book h2 { margin:0; font-size:1.15rem; font-weight:normal; }
-  .book .n { font-family:system-ui,sans-serif; font-size:.78rem; color:var(--muted); }
-  .book a { margin-left:auto; font-family:system-ui,sans-serif; font-size:.8rem; color:var(--accent);
-            text-decoration:none; white-space:nowrap; }
+  .hint { font-family:system-ui,sans-serif; font-size:.8rem; color:var(--muted); margin:6px 0 14px; }
   .w { display:flex; align-items:flex-start; gap:12px; background:var(--panel); border:1px solid var(--line);
        border-radius:12px; padding:12px 8px 12px 16px; margin-bottom:8px; }
   .w .body { flex:1; min-width:0; }
@@ -62,6 +57,8 @@
   .w .ctx { font-size:.95rem; line-height:1.45; color:#5c4b38; margin-top:3px; }
   .w .ctx mark { background:rgba(240,196,90,.45); color:inherit; border-radius:3px; padding:0 2px; }
   .w .meta { font-family:system-ui,sans-serif; font-size:.75rem; color:var(--muted); margin-top:5px; }
+  .w .meta a { color:var(--accent); text-decoration:none; }
+  .w .meta a:hover { text-decoration:underline; }
   .w .del { font:inherit; font-size:1.1rem; line-height:1; color:var(--muted); background:none;
             border:0; padding:6px 10px; cursor:pointer; border-radius:8px; }
   .w .del:hover { color:#9b3d2e; background:#fbf1ec; }
@@ -105,7 +102,6 @@
       <button data-tab="review" type="button">Review</button>
       <button data-tab="all" type="button">All words</button>
     </div>
-    <select id="book"><option value="">All books</option></select>
   </div>
   <div class="hint" id="hint"></div>
   <div id="list"><div class="empty">Loading…</div></div>
@@ -118,7 +114,6 @@ let WORDS = [];
 const QS = new URLSearchParams(location.search);
 let KIDS = [];
 let view = { tab: ["today", "review", "all"].includes(QS.get("tab")) ? QS.get("tab") : "today",
-             book: QS.get("book") || "",
              // "" = all kids, "none" = words nobody has been given yet, else a kid id
              kid: QS.get("kid") ?? (localStorage.getItem("vocab:kid") || "") };
 const kidName = id => (KIDS.find(k => k.id === id) || {}).name || "?";
@@ -172,7 +167,9 @@ function context(w){
 
 function card(w){
   const seen = (w.forms || []).filter(f => f !== w.word);
-  const meta = [when(w.created_at), w.page != null ? `page ${w.page + 1}` : "",
+  const src = w.book_id ? `from <a href="/book/${w.book_id}">${esc(w.title || "Untitled")}</a>`
+                        : (w.title ? `from ${esc(w.title)}` : "");
+  const meta = [when(w.created_at), src, w.page != null ? `page ${w.page + 1}` : "",
                 seen.length ? `seen as “${seen.map(esc).join("”, “")}”` : "",
                 !w.reviews ? "new" : `reviewed ${w.reviews}×`,
                 w.due_at && !isDue(w) ? `next ${dueLabel(w.due_at)}` : (w.reviews ? "due today" : "")
@@ -199,15 +196,14 @@ const graded = g => `<div class="graded">${GRADES.find(x => x.rating === g.ratin
 
 function render(){
   renderKids();
-  const inBook = w => (!view.book || String(w.book_id) === view.book) && inKid(w);
-  const nDue = WORDS.filter(w => inBook(w) && isDue(w)).length;
+  const nDue = WORDS.filter(w => inKid(w) && isDue(w)).length;
   for (const b of document.querySelectorAll(".seg button")){
     b.classList.toggle("on", b.dataset.tab === view.tab);
     if (b.dataset.tab === "review") b.innerHTML = "Review" + (nDue ? `<span class="n">${nDue}</span>` : "");
   }
   $("#hint").textContent = HINTS[view.tab];
   const since = midnight();
-  let rows = WORDS.filter(w => inBook(w) && (
+  let rows = WORDS.filter(w => inKid(w) && (
     view.tab === "today" ? w.created_at >= since :
     view.tab === "review" ? isDue(w) || GRADED.has(w.id) : true));
   // review: words you've already met first (most overdue first), then new ones
@@ -221,20 +217,7 @@ function render(){
       "No words saved yet.<br>Hold your finger on a word in the reader to add it here."}</div>`;
     return;
   }
-  // group by book, keeping each book's first word's place in the order
-  const groups = new Map();
-  for (const w of rows){
-    if (!groups.has(w.book_id)) groups.set(w.book_id, { title: w.title, words: [] });
-    groups.get(w.book_id).words.push(w);
-  }
-  let html = "";
-  for (const [bid, g] of groups){
-    html += `<div class="book"><h2>${esc(g.title || (bid ? "Untitled" : "A deleted book"))}</h2>
-      <span class="n">${g.words.length} word${g.words.length === 1 ? "" : "s"}</span>
-      ${bid ? `<a href="/book/${bid}">Open book ›</a>` : ""}</div>`;
-    for (const w of g.words) html += card(w);
-  }
-  $("#list").innerHTML = html;
+  $("#list").innerHTML = rows.map(card).join("");
   loadDefinitions(rows);
 }
 
@@ -272,16 +255,6 @@ async function pumpDefs(){
   pumpDefs();
 }
 
-function fillBooks(){
-  const seen = new Map();
-  for (const w of WORDS) if (w.book_id != null && !seen.has(w.book_id)) seen.set(w.book_id, w.title);
-  if (view.book && !seen.has(+view.book)) view.book = "";
-  $("#book").innerHTML = `<option value="">All books</option>` +
-    [...seen].sort((a, b) => (a[1]||"").localeCompare(b[1]||""))
-      .map(([id, t]) => `<option value="${id}">${esc(t || "Untitled")}</option>`).join("");
-  $("#book").value = view.book;
-}
-
 async function load(){
   try {
     const r = await fetch("/api/vocab", {cache:"no-store"});
@@ -295,7 +268,6 @@ async function load(){
     return;
   }
   if (view.kid && view.kid !== "none" && !KIDS.some(k => String(k.id) === view.kid)) view.kid = "";
-  fillBooks();
   render();
   if (!KIDS.length) openManage();
 }
@@ -366,14 +338,13 @@ async function assign(id, kid){
 
 function syncUrl(){
   const u = new URL(location.href);
-  view.book ? u.searchParams.set("book", view.book) : u.searchParams.delete("book");
+  u.searchParams.delete("book");
   view.tab !== "today" ? u.searchParams.set("tab", view.tab) : u.searchParams.delete("tab");
   view.kid ? u.searchParams.set("kid", view.kid) : u.searchParams.delete("kid");
   history.replaceState(null, "", u);
 }
 for (const b of document.querySelectorAll(".seg button"))
   b.onclick = () => { view.tab = b.dataset.tab; GRADED.clear(); syncUrl(); render(); };
-$("#book").onchange = e => { view.book = e.target.value; syncUrl(); render(); };
 
 async function grade(id, rating, cardEl){
   for (const b of cardEl.querySelectorAll(".grade button")) b.disabled = true;
@@ -416,7 +387,6 @@ $("#list").addEventListener("click", async e => {
   if (r && Auth.bounced(r)) return;
   if (!r || (!r.ok && r.status !== 404)){ alert("Couldn’t remove that word — try again."); return; }
   WORDS = WORDS.filter(x => x !== w);
-  fillBooks();
   render();
 });
 $("#list").addEventListener("change", e => {

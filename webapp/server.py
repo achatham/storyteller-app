@@ -944,6 +944,21 @@ async def api_page_redraw(book_id: int, idx: int):
     return {"ok": True}
 
 
+@app.post("/api/books/{book_id}/pages/{idx}/chat")
+async def api_page_chat(book_id: int, idx: int, body: dict = Body(...)):
+    """Interactive 'Direct the Illustrator' agent turn for one page."""
+    if not db.get_book(book_id) or not db.get_page(book_id, idx):
+        raise HTTPException(404, "no such page")
+    msg = str((body or {}).get("message") or "").strip()
+    if not msg:
+        raise HTTPException(400, "message required")
+    from .agent import directors
+    res = await asyncio.to_thread(directors.chat_direct_illustrator, book_id, idx, msg)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "agent chat unavailable")
+    return res
+
+
 @app.post("/api/books/{book_id}/debug/redraw-flagged")
 async def api_redraw_flagged(book_id: int, threshold: float = 4.0):
     """Redraw every page whose best score is below the pass threshold."""
@@ -1160,6 +1175,88 @@ async def api_sheet_redraw_pages(book_id: int, entity_id: str, variant_id: str):
     return {"ok": True, "pages": n}
 
 
+@app.post("/api/books/{book_id}/roster/{entity_id}/variants")
+async def api_roster_add_variant(book_id: int, entity_id: str, body: dict = Body(...)):
+    """Add a new variant to an entity in the book's registry.
+    Body: {id, label, kind?, when?, delta?, appearance?, sheet_prompt?, generate_sheet?}."""
+    if not db.get_book(book_id):
+        raise HTTPException(404, "no such book")
+    vid = str(body.get("id") or "").strip()
+    label = str(body.get("label") or "").strip()
+    if not vid or not label:
+        raise HTTPException(400, "id and label are required")
+    reg = await asyncio.to_thread(db.get_registry, book_id)
+    ent = next((e for e in (reg.get("entities") or []) if e.get("id") == entity_id), None)
+    if not ent:
+        raise HTTPException(404, f"no such entity: {entity_id}")
+    variants = ent.setdefault("variants", [])
+    if any(v.get("id") == vid for v in variants):
+        raise HTTPException(409, f"variant already exists: {vid}")
+    new_v = {
+        "id": vid,
+        "kind": str(body.get("kind") or "outfit"),
+        "label": label,
+        "when": str(body.get("when") or ""),
+        "delta": str(body.get("delta") or ""),
+        "appearance": str(body.get("appearance") or ent.get("base_appearance") or ""),
+        "sheet_prompt": str(body.get("sheet_prompt") or ""),
+    }
+    variants.append(new_v)
+    await asyncio.to_thread(db.save_registry, book_id, reg)
+    sheet_res = None
+    if body.get("generate_sheet"):
+        async with _sem:
+            sheet_res = await asyncio.to_thread(scene.regenerate_sheet, book_id, entity_id, vid)
+    return {"ok": True, "entity_id": entity_id, "variant": new_v, "sheet": sheet_res}
+
+
+@app.patch("/api/books/{book_id}/pages/{idx}/cast")
+async def api_page_patch_cast(book_id: int, idx: int, body: dict = Body(...)):
+    """Update a page's cast_json in place: either pass `cast` (full replacement list)
+    or `swaps` ({entity_id: new_variant_id}). Optional `redraw: true` queues a redraw."""
+    page = await asyncio.to_thread(db.get_page, book_id, idx)
+    if not page:
+        raise HTTPException(404, "no such page")
+    import json as _json
+    raw = page.get("cast_json") or "[]"
+    cast = _json.loads(raw) if isinstance(raw, str) else list(raw)
+    if isinstance(body.get("cast"), list):
+        cast = body["cast"]
+    elif isinstance(body.get("swaps"), dict):
+        swaps = body["swaps"]
+        for item in cast:
+            eid = item.get("entity_id")
+            if eid in swaps:
+                item["variant_id"] = swaps[eid]
+    else:
+        raise HTTPException(400, "provide either `cast` or `swaps`")
+    await asyncio.to_thread(db.set_page_cast, book_id, idx, cast)
+    if body.get("redraw"):
+        await asyncio.to_thread(db.delete_scene, book_id, idx)
+        asyncio.create_task(_safe_ensure(book_id, idx))
+    return {"ok": True, "idx": idx, "cast": cast, "redrawing": bool(body.get("redraw"))}
+
+
+@app.post("/api/books/{book_id}/roster/{entity_id}/swap-variant")
+async def api_roster_swap_variant(book_id: int, entity_id: str, body: dict = Body(...)):
+    """Bulk-swap an entity's variant across specified `pages` (or all matching pages).
+    Body: {from_variant, to_variant, pages?: [int], redraw?: bool}."""
+    if not db.get_book(book_id):
+        raise HTTPException(404, "no such book")
+    from_v = str(body.get("from_variant") or "").strip()
+    to_v = str(body.get("to_variant") or "").strip()
+    if not from_v or not to_v:
+        raise HTTPException(400, "from_variant and to_variant are required")
+    target_pages = set(int(p) for p in body["pages"]) if isinstance(body.get("pages"), list) else None
+    changed = await asyncio.to_thread(db.swap_page_variant, book_id, entity_id, from_v, to_v, target_pages)
+    if body.get("redraw") and changed:
+        for p in changed:
+            await asyncio.to_thread(db.delete_scene, book_id, p)
+            asyncio.create_task(_safe_ensure(book_id, p))
+    return {"ok": True, "entity_id": entity_id, "from_variant": from_v, "to_variant": to_v,
+            "changed_pages": changed, "redrawing": bool(body.get("redraw"))}
+
+
 @app.get("/api/books/{book_id}/pages/{idx}/history")
 def api_scene_history(book_id: int, idx: int):
     """Full generation history for one page: every run, every attempt (prompt +
@@ -1306,7 +1403,8 @@ def api_book_kid(book_id: int, body: dict = Body(...)):
 @app.get("/api/books/{book_id}/vocab")
 def api_book_vocab(book_id: int):
     """What the reader needs for vocab: the kids, this book's default kid, and
-    the words to highlight (this book's, plus the default kid's from any book)."""
+    the words to highlight (the default kid's words across all books, or all
+    saved words for a shared book)."""
     b = db.get_book(book_id)
     if not b:
         raise HTTPException(404, "no such book")

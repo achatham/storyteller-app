@@ -175,10 +175,19 @@ function renderHistory(titleHtml, target, hist, attBase){
   const isPage = target && target.page !== undefined;
   const redraw = target ? `<button class="rbtn" id="redraw">Redraw this ${isPage?"page":"sheet"}</button>` : "";
   const head = `<div class="dhead"><h2>${titleHtml}</h2>${redraw}</div>`;
+  const chatBox = isPage ? `<div class="gen" style="padding:12px 16px;margin-bottom:16px">
+      <div style="font-size:.82rem;font-weight:600;margin-bottom:6px">Direct the Illustrator (NB3 surgical / semantic edit)</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input id="chatMsg" type="text" placeholder="e.g. Remove the extra birdcage in the window and keep Harry untouched"
+               style="flex:1;padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:.84rem">
+        <button class="rbtn" id="chatSend">Apply</button>
+      </div>
+      <div id="chatReply" style="font-size:.8rem;color:var(--muted);margin-top:6px"></div>
+    </div>` : "";
   if (!hist.length){
-    D.innerHTML = head + `<div class="empty">No generation history${target?" — hit Redraw to generate one with a trace.":"."}</div>`;
+    D.innerHTML = head + chatBox + `<div class="empty">No generation history${target?" — hit Redraw to generate one with a trace.":"."}</div>`;
   } else {
-    D.innerHTML = head + hist.map(g => {
+    D.innerHTML = head + chatBox + hist.map(g => {
       const states = Object.entries(g.states||{}).map(([k,v]) => `<span class="chip"><b>${esc(k)}</b>: ${esc(v)}</span>`).join("");
       const atts = g.attempts.map(a => attCard(`${attBase(g)}/${a.attempt}/image`, a, a.attempt === g.chosen)).join("");
       return `<div class="gen"><h3>Generation #${g.gen_id} · kept attempt ${g.chosen} · final ${g.final_score ?? "—"}</h3>
@@ -186,6 +195,26 @@ function renderHistory(titleHtml, target, hist, attBase){
         <div class="meta" style="font-size:.74rem;color:var(--muted);margin-bottom:8px">${when(g.created_at)}</div>
         ${states?`<div class="states">${states}</div>`:""}<div class="atts">${atts}</div></div>`;
     }).join("");
+  }
+  if (isPage && $("#chatSend")){
+    $("#chatSend").onclick = async () => {
+      const msg = ($("#chatMsg").value || "").trim();
+      if (!msg) return;
+      const btn = $("#chatSend"), rep = $("#chatReply");
+      btn.disabled = true; btn.textContent = "Working…"; rep.textContent = "Running NB3 agent turn…";
+      try {
+        const resp = await fetch(`${API()}/pages/${target.page}/chat`, {
+          method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({message: msg})
+        });
+        const data = await resp.json();
+        if (!resp.ok) { rep.textContent = data.detail || data.error || "failed"; }
+        else {
+          rep.textContent = data.reply || (data.updated ? "Updated illustration." : "Done.");
+          if (data.updated) { await loadList(); await loadPage(target.page); }
+        }
+      } catch (e) { rep.textContent = String(e); }
+      btn.disabled = false; btn.textContent = "Apply";
+    };
   }
   if (target){
     $("#redraw").onclick = async () => {

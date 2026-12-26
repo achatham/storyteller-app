@@ -53,6 +53,7 @@ from . import db, scene
 COVER_SIZE = os.environ.get("STORY_COVER_SIZE", "2K")
 COVER_MAXW = int(os.environ.get("STORY_COVER_MAXW", "1024"))
 COVER_QUALITY = int(os.environ.get("STORY_COVER_QUALITY", "82"))
+COVER_UPSCALE_4K = os.environ.get("STORY_COVER_UPSCALE_4K", "0") == "1"
 # How many characters may appear on the cover. Above ~3 the faces get small and
 # identity drifts from the sheets; a cover is a hero shot, not a group photo.
 COVER_CAST = int(os.environ.get("STORY_COVER_CAST", "3"))
@@ -432,13 +433,15 @@ def _cast_sheets(book_id, cast, style_text, style_ref) -> list[dict]:
     return out
 
 
-def _draw(book_id, prompt, refs, out: Path, attempt: int, log) -> tuple | None:
+def _draw(book_id, prompt, refs, out: Path, attempt: int, log,
+          thinking_level: str = "medium") -> tuple | None:
     """Draw one cover candidate. Returns (prompt actually used, path) or None if the
     attempt produced no image. A content-policy refusal gets the same one-shot
     prompt rewrite the page and sheet paths use."""
     try:
         gem.generate_image(prompt, refs=refs or None, out_path=out,
-                           aspect="2:3", size=COVER_SIZE, model=COVER_IMAGE_MODEL)
+                           aspect="2:3", size=COVER_SIZE, model=COVER_IMAGE_MODEL,
+                           thinking_level=thinking_level)
         return prompt, out
     except gem.ImageRefused as ex:
         if not gem.is_policy_refusal(str(ex)):
@@ -448,7 +451,8 @@ def _draw(book_id, prompt, refs, out: Path, attempt: int, log) -> tuple | None:
         try:
             safe = gem.rewrite_prompt_safely(prompt, str(ex))
             gem.generate_image(safe, refs=refs or None, out_path=out,
-                               aspect="2:3", size=COVER_SIZE, model=COVER_IMAGE_MODEL)
+                               aspect="2:3", size=COVER_SIZE, model=COVER_IMAGE_MODEL,
+                               thinking_level=thinking_level)
             return safe, out
         except Exception as ex2:  # noqa: BLE001
             log(f"[cover] book {book_id}: still refused after rewrite ({ex2})")
@@ -459,17 +463,11 @@ def _draw(book_id, prompt, refs, out: Path, attempt: int, log) -> tuple | None:
         return None
 
 
-def _score_cover(path: Path, brief: str, sheet_refs, ref_labels, log) -> tuple:
+def _score_cover(image, brief: str, sheet_refs, ref_labels, log) -> tuple:
     """(score, critique) for one candidate -- the weakest sub-score, as everywhere
-    else in this pipeline, so one bad axis can't be averaged away.
-
-    Returns (None, None) when the critic won't grade the image at all. Gemini's
-    child-safety filter blocks some critiques of pictures of children outright, and
-    that block is persistent per image; treating it as a failure would burn every
-    reroll on an image that may be perfectly good. Unscored-but-drawn beats no
-    cover, which is the same call the page bake makes."""
+    else in this pipeline, so one bad axis can't be averaged away. Accepts Path or bytes."""
     try:
-        crit = gem.critique_image(path, brief, refs=sheet_refs or None,
+        crit = gem.critique_image(image, brief, refs=sheet_refs or None,
                                   ref_labels=ref_labels, schema=COVER_CRITIQUE_SCHEMA)
     except Exception as ex:  # noqa: BLE001
         log(f"[cover] critique unavailable ({str(ex)[:120]}) -- keeping the image unscored")
@@ -477,7 +475,74 @@ def _score_cover(path: Path, brief: str, sheet_refs, ref_labels, log) -> tuple:
     return min(int(crit.get(k, 0)) for k in COVER_SCORES), crit
 
 
-def ensure_cover(book_id: int, force: bool = False, log=print) -> bytes | None:
+def build_cover_request(book_id: int, log=print) -> dict | None:
+    """Build a Batch-ready NB3 cover generation spec + critique inputs for `book_id`."""
+    book = db.get_book(book_id)
+    if not book:
+        return None
+    registry = db.get_registry(book_id)
+    if not registry.get("entities"):
+        log(f"[cover] book {book_id}: no registry yet, skipping")
+        return None
+    style_text = scene._style_text(book["style"])
+    usage = db.variant_usage(book_id)
+    plan = _plan(book_id, book, registry, usage)
+    picked = _resolve_cast(plan["characters"], registry,
+                           _dominant_variants(book_id, registry), log=log)
+    with tempfile.TemporaryDirectory() as td:
+        style_ref = scene._style_anchor_path(book, td)
+        style_ref_bytes = style_ref.read_bytes() if style_ref and style_ref.exists() else None
+        cast = _cast_sheets(book_id, picked, style_text, style_ref)
+
+    ref_bytes: list[bytes] = []
+    notes: list[str] = []
+    has_style_ref = bool(style_ref_bytes)
+    if style_ref_bytes:
+        ref_bytes.append(style_ref_bytes)
+        notes.append(scene._STYLE_REF_NOTE.format(n=len(ref_bytes)))
+    for m in cast:
+        ref_bytes.append(m["sheet"])
+        who_ref = m["name"] + (f" as they appear here -- {m['label']}"
+                               if m["label"] else "")
+        notes.append(f"Image {len(ref_bytes)} is the canonical reference sheet for "
+                     f"{who_ref} [IDENTITY ONLY]: draw this character with EXACTLY that face, "
+                     "hair, build, age, species and clothing, relit naturally into the scene.")
+    who = ", ".join(m["name"] + (f" ({m['label']})" if m["label"] else "")
+                    for m in cast)
+    base_prompt = "\n\n".join(filter(None, [
+        style_text,
+        plan["scene"],
+        f"The characters shown are: {who}." if who else "",
+        COVER_FRAME,
+        " ".join(notes),
+    ]))
+    crit_brief = COVER_CRITIQUE.format(
+        title=book.get("title") or "this book",
+        scene=plan["scene"], style=style_text,
+        cast="\n".join(f"- {m['name']}" + (f" -- {m['label']}" if m["label"] else "")
+                       for m in cast) or "(none)")
+    ref_labels = [m["name"] + (f" ({m['label']})" if m["label"] else "")
+                  for m in cast]
+    sheet_refs = [m["sheet"] for m in cast]
+    return {
+        "key": f"cover:{book_id}",
+        "book_id": book_id,
+        "prompt": base_prompt,
+        "ref_bytes": ref_bytes,
+        "aspect": "2:3",
+        "size": COVER_SIZE,
+        "thinking_level": "medium",
+        "has_style_ref": has_style_ref,
+        "sheet_refs": sheet_refs,
+        "ref_labels": ref_labels,
+        "crit_brief": crit_brief,
+        "cast": cast,
+        "who": who,
+    }
+
+
+def ensure_cover(book_id: int, force: bool = False,
+                 upscale_4k: bool = COVER_UPSCALE_4K, log=print) -> bytes | None:
     """The book's cover image, drawn once and cached. Returns None (without raising)
     when the book isn't eligible yet or generation fails -- callers treat a cover as
     a nice-to-have and must never fail an import over one."""
@@ -504,46 +569,21 @@ def ensure_cover(book_id: int, force: bool = False, log=print) -> bytes | None:
             data = db.get_cover(book_id)
             if data:
                 return data
-        style_text = scene._style_text(book["style"])
-        usage = db.variant_usage(book_id)
-        plan = _plan(book_id, book, registry, usage)
-        picked = _resolve_cast(plan["characters"], registry,
-                               _dominant_variants(book_id, registry), log=log)
+        req = build_cover_request(book_id, log=log)
+        if not req:
+            return None
+        base_prompt = req["prompt"]
+        crit_brief = req["crit_brief"]
+        ref_labels = req["ref_labels"]
+        cast = req["cast"]
+        who = req["who"]
         with tempfile.TemporaryDirectory() as td:
-            style_ref = scene._style_anchor_path(book, td)
-            cast = _cast_sheets(book_id, picked, style_text, style_ref)
-            refs, notes = [], []
-            if style_ref and style_ref.exists():
-                refs.append(style_ref)
-                notes.append(scene._STYLE_REF_NOTE.format(n=len(refs)))
-            for m in cast:
-                p = Path(td) / f"ref{len(refs)}.webp"
-                p.write_bytes(m["sheet"])
+            refs = []
+            for i, b in enumerate(req["ref_bytes"]):
+                p = Path(td) / f"ref{i}.webp"
+                p.write_bytes(b)
                 refs.append(p)
-                # Name the variant in the ref note as well: without it the model has
-                # to reconcile "young Harry on the platform" against a sheet it is
-                # told to copy EXACTLY, and the sheet wins.
-                who_ref = m["name"] + (f" as they appear here -- {m['label']}"
-                                       if m["label"] else "")
-                notes.append(f"Image {len(refs)} is the canonical reference sheet for "
-                             f"{who_ref}: draw this character with EXACTLY that face, "
-                             "hair, build, age, species and clothing.")
-            who = ", ".join(m["name"] + (f" ({m['label']})" if m["label"] else "")
-                            for m in cast)
-            base_prompt = "\n\n".join(filter(None, [
-                style_text,
-                plan["scene"],
-                f"The characters shown are: {who}." if who else "",
-                COVER_FRAME,
-                " ".join(notes),
-            ]))
-            crit_brief = COVER_CRITIQUE.format(
-                title=book.get("title") or "this book",
-                scene=plan["scene"], style=style_text,
-                cast="\n".join(f"- {m['name']}" + (f" -- {m['label']}" if m["label"] else "")
-                               for m in cast) or "(none)")
-            ref_labels = [m["name"] + (f" ({m['label']})" if m["label"] else "")
-                          for m in cast]
+            sheet_ref_paths = refs[1:] if req["has_style_ref"] else refs
 
             best = None
             for attempt in range(1, COVER_TRIES + 1):
@@ -556,11 +596,12 @@ def ensure_cover(book_id: int, force: bool = False, log=print) -> bytes | None:
                 # copy. The cover is downscaled from 2K and shown large, so keep the
                 # one round-trip lossless.
                 out = Path(td) / f"cover{attempt}.png"
-                got = _draw(book_id, prompt, refs, out, attempt, log)
+                got = _draw(book_id, prompt, refs, out, attempt, log,
+                            thinking_level=req["thinking_level"])
                 if not got:
                     continue
                 prompt, path = got
-                score, crit = _score_cover(path, crit_brief, refs[1:], ref_labels, log)
+                score, crit = _score_cover(path, crit_brief, sheet_ref_paths, ref_labels, log)
                 rec = {"data": path.read_bytes(), "prompt": prompt, "score": score,
                        "crit": crit, "fix": (crit or {}).get("fix_hint", "")}
                 if best is None or (score or 0) > (best["score"] or 0):
@@ -571,7 +612,13 @@ def ensure_cover(book_id: int, force: bool = False, log=print) -> bytes | None:
                     break     # passed, or the critic won't grade it (an image beats none)
             if best is None:
                 return None
-            data = scene._compress(best["data"], COVER_MAXW, COVER_QUALITY)
+            raw_best = best["data"]
+            if upscale_4k:
+                try:
+                    raw_best = gem.upscale_image(raw_best, target_size="4K")
+                except Exception as ex:  # noqa: BLE001 -- upscale is optional enhancement
+                    log(f"[cover] book {book_id}: 4K upscale skipped ({ex})")
+            data = scene._compress(raw_best, COVER_MAXW, COVER_QUALITY)
         db.save_cover(book_id, data, prompt=best["prompt"],
                       cast=[{k: m[k] for k in ("name", "label", "entity_id", "variant_id")}
                             for m in cast])

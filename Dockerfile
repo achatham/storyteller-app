@@ -16,6 +16,7 @@ ENV STORY_APP_DB=/data/storyteller.db \
     STORY_OUT=/data/scratch \
     STORY_WORK=/data/work \
     STORY_LOGS=/data/logs \
+    STORY_AGENT_SESSIONS=/data/agent_sessions \
     STORY_PREFETCH=4 \
     STORY_WARM_PAGES=2 \
     PYTHONUNBUFFERED=1

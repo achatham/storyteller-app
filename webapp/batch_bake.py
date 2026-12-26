@@ -44,16 +44,21 @@ page converges exactly like an interactively-rendered one. Resumable: submitted
 jobs live in the batch_jobs table, so a restarted bake reattaches instead of
 resubmitting, and finished pages are stored as they complete.
 """
+import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from pipeline import gem, costs
-from pipeline.config import WEBP_QUALITY
+from PIL import Image
+
+from pipeline import gem, costs, masks
+from pipeline.config import AGENT_HARNESS, PAGE_IMAGE_MODEL, WEBP_QUALITY
 
 from . import bake_progress, batch_roster, batchjob, db, scene
 from .scene import (build_scene_context, build_round_request, apply_verdict,
@@ -150,7 +155,10 @@ class PageRun:
         return json.dumps({"mode": s["mode"], "pending_defect": s["pending_defect"],
                            "escalate": s["escalate"], "edit_instr": s["edit_instr"],
                            "ref_chars": s["ref_chars"], "best_actionable": best_actionable,
-                           "safe_prompt": s["safe_prompt"], "safety_tries": s["safety_tries"]})
+                           "safe_prompt": s["safe_prompt"], "safety_tries": s["safety_tries"],
+                           "brief_fixed": bool(s.get("brief_fixed")),
+                           "char_fixed": bool(s.get("char_fixed")),
+                           "sheet_fixed": bool(s.get("sheet_fixed"))})
 
     def save(self, status):
         s = self.state
@@ -178,6 +186,9 @@ class PageRun:
         s["ref_chars"] = carry.get("ref_chars", [])
         s["safe_prompt"] = carry.get("safe_prompt", "")
         s["safety_tries"] = carry.get("safety_tries", 0)
+        s["brief_fixed"] = bool(carry.get("brief_fixed", False))
+        s["char_fixed"] = bool(carry.get("char_fixed", False))
+        s["sheet_fixed"] = bool(carry.get("sheet_fixed", False))
         if s["best"]:
             actionable = carry.get("best_actionable", True)
             s["best_key"] = (0 if actionable else 1, s["best"][1])
@@ -310,61 +321,142 @@ def _cancelled(book_id) -> bool:
 
 # ---------------- one round ----------------
 
-def _run_generate(book_id, r, runs, open_idxs):
-    """GENERATE step: one image batch per model (fresh + escalated-revise pages can
-    need different models), all submitted before any is awaited. Fills pr.cand /
-    pr.req / pr.mode for each open page."""
+def _prepare_round_masks(book_id, r, runs, open_idxs):
+    """Run one shared NB3 Batch Object-Segmentation pass for open revising pages whose
+    defect qualifies for hard-masking, converting RGBA cutouts -> binary masks."""
+    seg_targets: list[tuple[int, str]] = []
+    for idx in open_idxs:
+        pr = runs[idx]
+        st = pr.state
+        if st.get("draft") is None or st.get("mask_bytes") is not None:
+            continue
+        rmode = masks.classify_repair_mode(st.get("pending_defect", ""), st.get("edit_instr", ""))
+        if rmode in ("hard_mask", "hard_mask_expanded"):
+            seg_targets.append((idx, rmode))
+    if not seg_targets:
+        return
+    seg_reqs = []
+    for idx, _ in seg_targets:
+        st = runs[idx].state
+        target = st.get("pending_defect") or st.get("edit_instr") or "the defective region"
+        seg_reqs.append({
+            "key": str(idx),
+            "base_image_bytes": st["draft"],
+            "prompt": (
+                f"Segment and isolate ONLY the object or defect region described here: {target}. "
+                "Keep foreground alpha solid for the target and transparent elsewhere."
+            ),
+            "background": "TRANSPARENT",
+            "aspect": "3:2",
+            "size": "1K",
+            "thinking_level": "medium",
+        })
+    try:
+        results = batchjob.run_image_batch(
+            book_id, r, f"seg:r{r}", seg_reqs, PAGE_IMAGE_MODEL,
+            f"bake b{book_id} r{r} seg", log=log, preserve_alpha=True,
+        )
+    except Exception as ex:  # noqa: BLE001 -- segmentation fallback is semantic revise
+        log(f"r{r} seg: batch failed ({ex}); falling back to semantic revise")
+        return
+    if not results:
+        return
+    masked_n = 0
+    for idx, rmode in seg_targets:
+        seg_bytes = results.get(str(idx))
+        if not isinstance(seg_bytes, (bytes, bytearray)):
+            continue
+        pr = runs[idx]
+        try:
+            draft_size = Image.open(io.BytesIO(pr.state["draft"])).size
+            expanded = rmode == "hard_mask_expanded"
+            mbytes = masks.alpha_to_binary_mask(
+                bytes(seg_bytes),
+                threshold=32,
+                dilate_px=42 if expanded else 24,
+                bbox_pad_px=64 if expanded else 0,
+                target_size=draft_size,
+            )
+            cov = masks.mask_coverage(mbytes)
+            if 0.5 <= cov <= 65.0:
+                pr.state["mask_bytes"] = mbytes
+                masked_n += 1
+        except Exception as ex:  # noqa: BLE001
+            log(f"page {idx}: mask build failed ({ex}); falling back to semantic revise")
+    if masked_n:
+        log(f"r{r} seg: prepared {masked_n}/{len(seg_targets)} hard mask(s)")
+
+
+def _run_generate(book_id, r, runs, open_idxs, setting_anchors=None):
+    """GENERATE step: optional Batch segmentation for hard-mask revises, then one image
+    batch per model submitted concurrently. Only increments pr.attempt on an actual
+    image response (so policy refusals don't burn attempts)."""
+    _prepare_round_masks(book_id, r, runs, open_idxs)
+    setting_anchors = setting_anchors or {}
     groups: dict = {}
     refreshed = 0
     for idx in open_idxs:
         pr = runs[idx]
-        # a sheet fixed in the roster since this page was admitted (or since last round)
-        # must be what this round draws and is critiqued against
         refreshed += scene.refresh_sheet_refs(pr.ctx)
         pr.name_cache.clear()
-        pr.req = build_round_request(pr.ctx, pr.state, pr.name_cache)
+        skey = pr.ctx.get("setting_key")
+        hero = setting_anchors.get(skey) if skey else None
+        pr.req = build_round_request(pr.ctx, pr.state, pr.name_cache, hero_anchor=hero)
         pr.mode = pr.req["mode"]
-        pr.attempt += 1
         pr.cand = None
         groups.setdefault(pr.req["model"], []).append(idx)
     if refreshed:
         log(f"r{r}: picked up {refreshed} roster sheet(s) edited since the last round")
 
-    # Submit every model's batch first, then collect: the jobs queue on Google's side
-    # concurrently, so a mixed round (fresh pages on flash + escalated revises on pro)
-    # waits about one batch time instead of one per model.
     jobs = {}
+    size_hints_by_model = {}
     for model, idxs in groups.items():
         short = model.split("-image")[0].split("-")[-1] or "img"
         kind = f"gen:{short}"
-        reqs = [{"key": str(idx), "prompt": runs[idx].req["prompt"],
-                 "ref_bytes": runs[idx].req["ref_bytes"], "aspect": "3:2"} for idx in idxs]
+        reqs = []
+        hints = {}
+        for idx in idxs:
+            rq = runs[idx].req
+            item = {
+                "key": str(idx),
+                "prompt": rq["prompt"],
+                "ref_bytes": rq["ref_bytes"],
+                "aspect": "3:2",
+                "size": rq.get("size", scene.IMAGE_SIZE),
+                "thinking_level": rq.get("thinking_level", scene.IMAGE_THINKING_LEVEL),
+            }
+            if rq.get("base_image_bytes") is not None:
+                item["base_image_bytes"] = rq["base_image_bytes"]
+            if rq.get("mask_bytes") is not None:
+                item["mask_bytes"] = rq["mask_bytes"]
+            reqs.append(item)
+            hints[str(idx)] = item["size"]
+        size_hints_by_model[model] = hints
         jobs[model] = (kind, batchjob.submit_image_batch(book_id, r, kind, reqs, model,
                                                          f"bake b{book_id} r{r} {kind}", log=log))
     for model, idxs in groups.items():
         kind, job = jobs[model]
-        results = batchjob.collect_image_batch(book_id, r, kind, job, model, log=log)
+        results = batchjob.collect_image_batch(
+            book_id, r, kind, job, model, log=log, size_hints=size_hints_by_model.get(model))
         if results is None:
             log(f"r{r} {kind}: no results -- pages retry next round")
             continue
         for idx in idxs:
+            pr = runs[idx]
+            pr.state["mask_bytes"] = None
             res = results.get(str(idx))
             if res is None:
                 continue
             if isinstance(res, (bytes, bytearray)):
-                runs[idx].cand = bytes(res)
+                pr.attempt += 1
+                pr.cand = bytes(res)
                 continue
-            # No image: a blocked/empty generation. On a content-policy refusal, rewrite
-            # the prompt so the NEXT round regenerates a policy-safe version -- via the
-            # same state["safe_prompt"] field build_round_request reads on both paths.
-            # Persisted to carry_json so a crash-resume keeps the rewrite. A transient
-            # empty just leaves cand=None and retries the same prompt next round.
-            st = runs[idx].state
+            st = pr.state
             if res.policy and st["safety_tries"] < SAFETY_REWRITES:
-                st["safe_prompt"] = gem.rewrite_prompt_safely(runs[idx].req["prompt"], res.reason)
+                st["safe_prompt"] = gem.rewrite_prompt_safely(pr.req["prompt"], res.reason)
                 st["safety_tries"] += 1
-                runs[idx].save(status="pending")
-                log(f"page {idx}: image blocked [{res.reason}] -- rewrote prompt for next round")
+                pr.save(status="pending")
+                log(f"page {idx}: image blocked [{res.reason}] -- rewrote prompt without burning attempt")
 
 
 def _score_round(book_id, r, runs, open_idxs) -> dict:
@@ -380,7 +472,7 @@ def _score_round(book_id, r, runs, open_idxs) -> dict:
                                   ref_labels=pr.ctx["ref_labels"], schema=SCENE_CRITIQUE_SCHEMA,
                                   tries=CRITIQUE_TRIES, lite_brief=critique_prompt_lite(pr.ctx))
         fix_ok, v = True, None
-        if pr.mode == "revise" and pr.state["pending_defect"]:
+        if pr.mode in ("revise", "hard_mask_edit") and pr.state["pending_defect"]:
             v = _verify_fix(pr.cand, pr.state["pending_defect"])
             fix_ok = bool(v.get("resolved", True))
         return {"crit": crit, "fix_ok": fix_ok, "verify": v}
@@ -402,16 +494,12 @@ def _score_round(book_id, r, runs, open_idxs) -> dict:
     return out
 
 
-def _apply_round(book_id, r, runs, open_idxs, scored):
-    """Fold this round's critiques into each page's state, record the attempt to the
-    debug history, and finalise any page that just passed (store its image now so the
-    reader can show it while the bake continues).
-
-    Non-done pages' advanced state is persisted only AFTER the whole round applies
-    (and the caller then bumps the resume-round pointer), so a crash mid-round makes
-    the resume re-run this round cleanly from each page's pre-round state instead of
-    double-applying a verdict to a page that already advanced. Done pages are stored
-    immediately (terminal + idempotent)."""
+def _apply_round(book_id, r, runs, open_idxs, scored,
+                 setting_anchors=None, setting_counts=None):
+    """Fold this round's critiques into each page's state, handle spec_error root fixes,
+    update setting-scoped hero anchors, record attempts, and finalise passed pages."""
+    setting_anchors = setting_anchors if setting_anchors is not None else {}
+    setting_counts = setting_counts or {}
     to_save = []
     for idx in open_idxs:
         pr = runs[idx]
@@ -426,7 +514,18 @@ def _apply_round(book_id, r, runs, open_idxs, scored):
         db.scene_attempt_add(book_id, idx, pr.gen_id, pr.attempt, pr.mode, pr.req["prompt"],
                              _compress(pr.cand, DEBUG_MAXW, DEBUG_QUALITY),
                              json.dumps(crit), res["min"], res["avg"])
+        spec_layer = scene.apply_spec_error(
+            book_id, pr.ctx, crit, pr.state, pr.trace, idx, persist_db=True)
+        if spec_layer:
+            to_save.append(pr)
+            continue
         if res["done"]:
+            skey = pr.ctx.get("setting_key")
+            if skey and skey not in setting_anchors and setting_counts.get(skey, 0) >= 3:
+                setting_anchors[skey] = {
+                    "bytes": _compress(pr.cand, SCENE_MAXW, WEBP_QUALITY),
+                    "label": f"same setting on page {idx}",
+                }
             _finalise_page(book_id, pr)
         else:
             to_save.append(pr)
@@ -434,7 +533,7 @@ def _apply_round(book_id, r, runs, open_idxs, scored):
         pr.save(status="revising" if pr.state["draft"] is not None else "pending")
 
 
-def run_round(book_id, r, runs, open_idxs) -> int:
+def run_round(book_id, r, runs, open_idxs, setting_anchors=None, setting_counts=None) -> int:
     """Run one full round over the given open pages (chosen by the caller: admitted,
     still actionable, attempts remaining). Returns how many pages remain actionable."""
     if not open_idxs:
@@ -447,9 +546,17 @@ def run_round(book_id, r, runs, open_idxs) -> int:
     _report(book_id, phase="draw", round=r, round_since=t0, open=len(open_idxs),
             attempts_left=max(MAX_ROUNDS - runs[i].attempt - 1 for i in open_idxs),
             step="generate", step_since=t0, scored=None)
-    _run_generate(book_id, r, runs, open_idxs)
+    if setting_anchors is None:
+        _run_generate(book_id, r, runs, open_idxs)
+    else:
+        _run_generate(book_id, r, runs, open_idxs, setting_anchors=setting_anchors)
     t1 = time.time()
-    _apply_round(book_id, r, runs, open_idxs, _score_round(book_id, r, runs, open_idxs))
+    scored = _score_round(book_id, r, runs, open_idxs)
+    if setting_anchors is None and setting_counts is None:
+        _apply_round(book_id, r, runs, open_idxs, scored)
+    else:
+        _apply_round(book_id, r, runs, open_idxs, scored,
+                     setting_anchors=setting_anchors, setting_counts=setting_counts)
     # round fully applied: advance the resume pointer so a later restart won't redo it
     done_after = db.bps_counts(book_id).get("done", 0)
     db.bake_upsert(book_id, "baking", round=r + 1, done_pages=done_after)
@@ -478,13 +585,26 @@ def _finalise_page(book_id, pr, judged=None):
         # empty/blocked responses every round), keep the last drawn candidate unscored
         # rather than dropping the page -- an unscored illustration beats a blank.
         if pr.cand is not None:
+            score = None
+            style_text = pr.ctx.get("style_text")
+            if style_text:
+                with tempfile.TemporaryDirectory() as td:
+                    mc = scene._minimal_score(pr.cand, Path(td), style_text)
+                if mc:
+                    score = min(mc["physical"], mc["style_ok"], mc["no_stray_text"])
+                    pr.trace["critique_tier"] = "minimal"
+                    pr.trace["minimal_issues"] = mc.get("issues", [])
             data = _compress(pr.cand, SCENE_MAXW, WEBP_QUALITY)
             pr.trace["chosen"] = pr.attempt
-            pr.trace["fallback"] = "kept last candidate (critique never scored this page)"
-            db.scene_store(book_id, pr.idx, data, None, trace=json.dumps(pr.trace))
+            pr.trace["fallback"] = (
+                "minimal picture-only score (full critique blocked)"
+                if score is not None
+                else "kept last candidate (critique never scored this page)"
+            )
+            db.scene_store(book_id, pr.idx, data, score, trace=json.dumps(pr.trace))
             db.scene_gen_add(book_id, pr.idx, pr.gen_id, pr.ctx["page"]["brief"],
-                             json.dumps(pr.ctx["states"]), pr.attempt, None)
-            db.bps_save(book_id, pr.idx, status="done", done=1, best_score=None,
+                             json.dumps(pr.ctx["states"]), pr.attempt, score)
+            db.bps_save(book_id, pr.idx, status="done", done=1, best_score=score,
                         best_attempt=pr.attempt)
             return
         if s.get("draft") is not None:
@@ -614,6 +734,20 @@ def finalise(book_id, runs):
 
 # ---------------- entry ----------------
 
+def _count_setting_pages(book_id: int) -> dict[tuple[str, str], int]:
+    """Count pages per scoped `(entity_id, view)` setting key for Wave-2 hero anchors."""
+    counts: dict[tuple[str, str], int] = {}
+    for p in db.get_pages(book_id):
+        try:
+            plan = scene.plan_page_sheets(book_id, p["idx"])
+        except Exception:  # noqa: BLE001
+            continue
+        skey = scene._primary_setting_key(plan)
+        if skey:
+            counts[skey] = counts.get(skey, 0) + 1
+    return counts
+
+
 def _draw_open_pages(book_id, roster, runs, plan_cache, r, pass_name="main") -> int:
     """Run batch rounds until nothing is actionable (admitting pages as their sheets
     land), finish a small tail interactively, then finalise the stragglers. Returns
@@ -621,6 +755,8 @@ def _draw_open_pages(book_id, roster, runs, plan_cache, r, pass_name="main") -> 
     continuity review staged afterwards (`pass_name` tells the progress display which)."""
     max_round = r + MAX_ROUNDS * 4
     tail = False
+    setting_counts = _count_setting_pages(book_id)
+    setting_anchors: dict[tuple[str, str], dict] = {}
     _report(book_id, phase="draw", phase_since=time.time(), **{"pass": pass_name},
             round=r, open=0, step=None, scored=None, tail=None, judge=None)
     while r < max_round:
@@ -642,7 +778,8 @@ def _draw_open_pages(book_id, roster, runs, plan_cache, r, pass_name="main") -> 
                 break                     # roster done and nothing left to generate
             time.sleep(gem.POLL_SECONDS)   # sheets still drawing -- wait, then re-admit
             continue
-        run_round(book_id, r, runs, open_idxs)
+        run_round(book_id, r, runs, open_idxs,
+                  setting_anchors=setting_anchors, setting_counts=setting_counts)
         r += 1
     roster.join()
     if _cancelled(book_id):
@@ -765,6 +902,12 @@ def run(book_id: int):
             if _cancelled(book_id):
                 db.set_status(book_id, "roster_review", "bake cancelled — review or re-illustrate")
                 return
+        if AGENT_HARNESS and not _cancelled(book_id):
+            try:
+                from .agent import directors
+                directors.run_continuity_triage_agent(book_id, log=log)
+            except Exception as ex:  # noqa: BLE001 -- best-effort post-draw triage
+                log(f"agent continuity triage skipped ({ex})")
         done = db.bps_counts(book_id).get("done", 0)
         db.bake_upsert(book_id, "done", round=r, done_pages=done)
         db.set_status(book_id, "ready", f"{done} pages illustrated (batch)")

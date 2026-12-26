@@ -292,8 +292,8 @@ function toggleFS(){ try {
 function syncFS(){ $("#fs").textContent = (inFS() ? "⛶ Exit full screen" : "⛶ Full screen"); }
 if (!fsSupported()) $("#fs").style.display = "none";
 $("#fs").onclick = e => { e.stopPropagation(); toggleFS(); };
-$("#vocab").onclick = e => { e.stopPropagation(); window.location.href = "/vocab?book=" + BOOK_ID; };
-// long-press a word to save it to this book's vocabulary list
+$("#vocab").onclick = e => { e.stopPropagation(); window.location.href = (window.Vocab && Vocab.vocabUrl) ? Vocab.vocabUrl() : "/vocab"; };
+// long-press a word to save it to the kid's vocabulary list
 if (window.Vocab) Vocab.attach({ root: document.querySelector(".read"), bookId: BOOK_ID, getPage: () => state.i });
 if (window.Vocab && Vocab.bindKidSelect) Vocab.bindKidSelect($("#vkid"));
 $("#bookview").onclick = e => { e.stopPropagation(); window.location.href = "/book/" + BOOK_ID; };
