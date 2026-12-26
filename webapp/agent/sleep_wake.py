@@ -11,7 +11,7 @@ from typing import Any
 from pipeline import costs
 from pipeline.config import AGENT_MODEL, AGENT_SESSIONS_DIR
 
-from .. import db
+from .. import db, storage
 
 
 class SessionManager:
@@ -69,6 +69,13 @@ class SessionManager:
             raise RuntimeError("GEMINI_API_KEY is not configured")
 
         self.save_dir.mkdir(parents=True, exist_ok=True)
+        gcs_prefix = storage.agent_session_prefix(self.book_id)
+        if storage.is_gcs():
+            try:
+                storage.get_storage().sync_dir_from_storage(gcs_prefix, self.save_dir)
+            except Exception:  # noqa: BLE001 -- fresh session fallback on sync miss
+                pass
+
         existing = db.agent_session_get(self.book_id, self.scope)
         has_files = bool(existing and any(self.save_dir.glob(f"*{existing['session_id']}*")))
         if existing and has_files:
@@ -107,17 +114,24 @@ class SessionManager:
         )
 
         t0 = time.monotonic()
-        async with Agent(cfg) as agent:
-            resp = await agent.chat(prompt)
-            structured = None
-            if response_schema is not None:
+        try:
+            async with Agent(cfg) as agent:
+                resp = await agent.chat(prompt)
+                structured = None
+                if response_schema is not None:
+                    try:
+                        so = await resp.structured_output()
+                        structured = so.model_dump() if hasattr(so, "model_dump") else so
+                    except Exception:  # noqa: BLE001
+                        structured = None
+                text = await resp.text()
+                self._record_usage(agent, kind=f"agent:{self.scope}")
+        finally:
+            if storage.is_gcs():
                 try:
-                    so = await resp.structured_output()
-                    structured = so.model_dump() if hasattr(so, "model_dump") else so
-                except Exception:  # noqa: BLE001
-                    structured = None
-            text = await resp.text()
-            self._record_usage(agent, kind=f"agent:{self.scope}")
+                    storage.get_storage().sync_dir_to_storage(self.save_dir, gcs_prefix)
+                except Exception:  # noqa: BLE001 -- best-effort session upload
+                    pass
 
         db.agent_session_upsert(
             self.book_id, self.scope, conv_id,

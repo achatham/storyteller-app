@@ -925,16 +925,20 @@ def run(book_id: int):
 
 def main():
     book_id = int(sys.argv[1])
-    try:
-        run(book_id)
-    except Exception as ex:  # noqa: BLE001
-        traceback.print_exc()
-        db.bake_upsert(book_id, "failed", detail=f"{type(ex).__name__}: {str(ex)[:300]}")
-        db.set_status(book_id, "roster_review", f"bake failed: {str(ex)[:120]}")
-        db.job_finish(book_id, "bake", "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
-        sys.exit(1)
-    else:
-        db.job_finish(book_id, "bake")
+    os.environ.setdefault("STORY_RUN", f"book:{book_id}")
+    from . import jobs
+
+    with jobs.WorkerLogTee("bake", book_id):
+        try:
+            run(book_id)
+        except Exception as ex:  # noqa: BLE001
+            traceback.print_exc()
+            db.bake_upsert(book_id, "failed", detail=f"{type(ex).__name__}: {str(ex)[:300]}")
+            db.set_status(book_id, "roster_review", f"bake failed: {str(ex)[:120]}")
+            db.job_finish(book_id, "bake", "failed", f"{type(ex).__name__}: {str(ex)[:300]}")
+            sys.exit(1)
+        else:
+            db.job_finish(book_id, "bake")
 
 
 if __name__ == "__main__":

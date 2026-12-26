@@ -1,0 +1,50 @@
+// ===============================================================
+// Assumed Data Model & Access Architecture
+// ===============================================================
+//
+// Project: storyteller-294 (Storyteller)
+//
+// This project uses Cloud Firestore exclusively from trusted server-side
+// workloads via the Firebase Admin / Google Cloud Firestore server SDKs:
+//   - Cloud Run FastAPI service: storyteller-api
+//   - Cloud Run Jobs: storyteller-process, storyteller-bake, storyteller-epub
+//
+// Server SDKs authenticate via IAM service account credentials and bypass
+// Cloud Firestore client Security Rules. End-user authentication and
+// authorization are enforced server-side in `webapp/auth.py` (Firebase Auth
+// Bearer token / `__session` cookie verification + Secret Manager
+// `STORYTELLER_ALLOWED_EMAILS` allowlist).
+//
+// The browser frontend (`webapp/static/`) NEVER connects directly to Cloud
+// Firestore; all browser traffic flows through `/api/**` to `storyteller-api`.
+//
+// Server-Managed Collections (zero direct client access):
+//   - Collection: vocab_definitions (configurable via STORY_FIRESTORE_COLLECTION)
+//     Document ID: "{word}~{sha256_prefix_16}"
+//     Fields: word (string), context (string), definition (string),
+//             part_of_speech (string), example (string), model (string),
+//             prompt_version (int), created_at (number)
+//   - All other collections and subcollections managed by `storyteller-api`
+//     and Cloud Run Jobs are similarly server-only.
+//
+// Security Policy:
+//   Strict default-deny for all client SDK reads and writes at every document
+//   and subcollection depth. If direct client-side Firestore access is ever
+//   introduced in the future, add explicit per-collection rules with
+//   authentication, authorization, and schema/type/size validation for both
+//   create and update operations while preserving this catch-all deny rule.
+//
+// ===============================================================
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Deny all direct client reads and writes at every document and
+    // subcollection depth. Server-side Cloud Run services and jobs access
+    // Firestore via IAM credentials and bypass these client security rules.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

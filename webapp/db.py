@@ -248,6 +248,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind        TEXT,       -- process|bake|epub
     status      TEXT,       -- running|done|failed|cancelled|interrupted
     pid         INTEGER,
+    execution_name TEXT,
     detail      TEXT,
     started_at  REAL,
     finished_at REAL,
@@ -435,6 +436,9 @@ def init():
         if "progress" not in bcols:   # live phase/step/ETA inputs (JSON), see bake_progress
             c.execute("ALTER TABLE batch_bake ADD COLUMN progress TEXT")
         lcols = {r["name"] for r in c.execute("PRAGMA table_info(reading_log)")}
+        jcols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+        if "execution_name" not in jcols:
+            c.execute("ALTER TABLE jobs ADD COLUMN execution_name TEXT")
         vcols = {r["name"] for r in c.execute("PRAGMA table_info(vocab)")}
         if "forms" not in vcols:   # printed forms of a headword (webapp/lemma)
             c.execute("ALTER TABLE vocab ADD COLUMN forms TEXT")
@@ -536,14 +540,15 @@ def list_books() -> list[dict]:
 
 # ---------------- durable worker jobs ----------------
 
-def job_start(book_id, kind, pid=None):
+def job_start(book_id, kind, pid=None, execution_name=None):
     now = time.time()
     with conn() as c:
-        c.execute("INSERT INTO jobs(book_id,kind,status,pid,detail,started_at,finished_at,updated_at) "
-                  "VALUES (?,?, 'running', ?, NULL, ?, NULL, ?) "
+        c.execute("INSERT INTO jobs(book_id,kind,status,pid,execution_name,detail,started_at,finished_at,updated_at) "
+                  "VALUES (?,?, 'running', ?, ?, NULL, ?, NULL, ?) "
                   "ON CONFLICT(book_id,kind) DO UPDATE SET status='running', pid=excluded.pid, "
+                  "execution_name=excluded.execution_name, "
                   "detail=NULL, started_at=excluded.started_at, finished_at=NULL, updated_at=excluded.updated_at",
-                  (book_id, kind, pid, now, now))
+                  (book_id, kind, pid, execution_name, now, now))
 
 
 def job_finish(book_id, kind, status="done", detail=None):
@@ -2010,3 +2015,104 @@ def review_delete(book_id, review_id):
     with conn() as c:
         c.execute("DELETE FROM continuity_reviews WHERE book_id=? AND id=?",
                   (book_id, review_id))
+
+
+# ---------------- cross-backend helpers & dual-backend dispatch ----------------
+
+def backend_name() -> str:
+    return "firestore" if os.environ.get("STORY_BACKEND", "sqlite").strip().lower() == "firestore" else "sqlite"
+
+
+def is_firestore() -> bool:
+    return backend_name() == "firestore"
+
+
+def epub_exists(book_id) -> bool:
+    return epub_path(book_id).exists()
+
+
+def epub_save(book_id, data: bytes):
+    EPUB_DIR.mkdir(parents=True, exist_ok=True)
+    epub_path(book_id).write_bytes(data)
+
+
+def epub_read(book_id) -> bytes | None:
+    p = epub_path(book_id)
+    return p.read_bytes() if p.is_file() else None
+
+
+def bjobs_for_book(book_id) -> list[dict]:
+    with conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM batch_jobs WHERE book_id=?", (book_id,))]
+
+
+def search_pages_raw(book_id) -> list[dict]:
+    with conn() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT idx, chapter_idx, title, setting, brief, cast_json, read_text "
+            "FROM pages WHERE book_id=? ORDER BY idx", (book_id,))]
+
+
+def scene_attempts_for_book(book_id) -> list[dict]:
+    with conn() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT idx, gen_id, attempt, mode, min_score, critique "
+            "FROM scene_attempts WHERE book_id=? ORDER BY idx, gen_id, attempt", (book_id,))]
+
+
+def rebuild_pages_bundle(book_id) -> list[dict]:
+    return get_pages(book_id)
+
+
+_FIRESTORE_DISPATCH_NAMES = (
+    "init", "database_stats",
+    "create_book", "set_status", "set_num_pages", "fill_metadata", "get_book", "list_books",
+    "job_start", "job_finish", "jobs_for_book", "interrupt_running_jobs",
+    "delete_book", "books_in_progress", "clear_segmentation", "get_book_file",
+    "save_registry", "get_registry",
+    "add_chapter", "get_chapters", "get_chapter_cast",
+    "add_page", "update_page_text", "get_pages", "rebuild_pages_bundle", "search_pages_raw",
+    "page_casts", "page_briefs", "variant_usage", "update_page_plan", "update_page_brief",
+    "get_page", "set_page_cast", "swap_page_variant",
+    "save_sheet", "get_sheet", "get_any_sheet", "list_sheets", "has_sheet", "delete_sheet",
+    "iter_scene_blobs", "update_scene_blob", "scene_row", "scene_status", "scene_score",
+    "scene_data", "delete_scene", "scene_set_status", "scene_store", "scene_trace",
+    "next_gen_id", "scene_attempt_add", "scene_gen_add", "debug_pages", "page_attempt_rows",
+    "scene_history", "scene_attempt_image", "scene_attempts_for_book",
+    "next_sheet_gen_id", "sheet_attempt_add", "sheet_gen_add", "debug_sheets",
+    "sheet_history", "sheet_attempt_image", "flagged_scenes", "flagged_sheets",
+    "clear_art", "reset_generating", "scene_progress",
+    "get_style_sample", "save_style_sample", "styles_with_samples",
+    "get_style_medium_ref", "save_style_medium_ref", "styles_with_medium_refs",
+    "agent_session_get", "agent_session_upsert",
+    "get_cover", "cover_meta", "save_cover", "delete_cover", "books_with_covers",
+    "set_illustration_mode", "bake_upsert", "bake_get", "bake_progress", "bake_progress_reset",
+    "bjobs_for_book", "bjobs_for_round", "batch_job_durations", "books_baking",
+    "bps_init", "bps_skip_illustrated", "bps_get", "bps_all", "bps_actionable",
+    "bps_counts", "bps_save", "bjob_upsert", "bjob_get", "bjob_set_state",
+    "batch_req_add", "outstanding_batch", "bake_clear", "bake_retry_failed",
+    "bake_reopen_pages", "bake_stage_redraws",
+    "epub_exists", "epub_save", "epub_read", "epub_upsert", "epub_get", "epubs_pending",
+    "set_progress", "get_progress", "get_progress_at", "log_reading", "reading_history",
+    "kids_list", "kid_add", "kid_rename", "kid_delete", "book_set_kid",
+    "vocab_add", "vocab_assign", "vocab_without_forms", "vocab_set_headword",
+    "vocab_list", "vocab_words_for_reader", "vocab_get", "vocab_record_review",
+    "definition_get", "definition_put", "vocab_delete",
+    "review_add", "review_get", "reviews_for_book", "review_mark_applied", "review_delete",
+)
+
+
+def _wrap_dual(name: str, sqlite_fn):
+    def _wrapped(*args, **kwargs):
+        if is_firestore():
+            from . import db_firestore
+            return getattr(db_firestore.get_store(), name)(*args, **kwargs)
+        return sqlite_fn(*args, **kwargs)
+
+    _wrapped.__name__ = sqlite_fn.__name__
+    _wrapped.__doc__ = sqlite_fn.__doc__
+    return _wrapped
+
+
+for _fn_name in _FIRESTORE_DISPATCH_NAMES:
+    globals()[_fn_name] = _wrap_dual(_fn_name, globals()[_fn_name])

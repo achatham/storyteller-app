@@ -41,7 +41,10 @@
 </style>
 </head><body>
 <header>
-  <a class="back" href="/">&#8592; Library</a>
+  <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <a class="back" href="/">&#8592; Library</a>
+    <span id="auth-bar" class="note" style="margin:0" hidden><span id="auth-email"></span> · <a href="#" id="auth-signout" style="color:var(--accent);text-decoration:none">Sign out</a></span>
+  </div>
   <h1 id="title">…</h1>
   <div class="auth" id="auth"></div>
 </header>
@@ -117,22 +120,22 @@
 </main>
 <script src="/static/auth.js"></script>
 <script>
-const ID = __BOOK_ID__;
+const ID = StoryRoute.bookId("__BOOK_ID__");
 const $ = s => document.querySelector(s);
 const usd = n => "$" + (n||0).toFixed(n>=1?2:3);
 const esc = s => (s||"").replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 let numPages = 0;
 
-// Fetch JSON, treating an auth-proxy bounce (redirect / non-OK / login HTML) as
-// "not signed in" rather than letting it render as blank or stale content.
+// Fetch JSON, surfacing auth rejections (401/403) via the shared auth modal.
 async function getJSON(url){
   const r = await fetch(url, {cache:"no-store"});
-  if (Auth.bounced(r)) throw new Error("auth");   // expired session -> sign-in overlay
-  if (!r.ok) throw new Error("not signed in (HTTP " + r.status + ")");
-  return r.json();   // login pages are HTML -> this throws, caught the same way
+  if (Auth.bounced(r)) throw new Error("auth");
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
 }
 
 (async () => {
+  if (ID == null) { $("#title").textContent = "Missing book ID"; return; }
   let b;
   try {
     b = await getJSON("/api/books/"+ID);

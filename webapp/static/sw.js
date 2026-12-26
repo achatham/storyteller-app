@@ -8,14 +8,29 @@
 //              refresh the cache in the background for next time. (Use the in-app
 //              "Check for updates" to jump straight to a new build.)
 //
+// Auth bypass:
+//  - Cross-origin requests (gstatic.com, googleapis.com, firebaseapp.com, etc.)
+//    are never intercepted.
+//  - Firebase Hosting reserved endpoints (/__/*, including /__/auth/*) and
+//    /api/auth/* are bypassed straight to the network.
+//
 // Offline books: the reader's "Save for offline" downloads a book's meta, page
 // text, chapter flows and every image into IndexedDB (see offline.js). When the
-// network fails, we rebuild those exact /api/* responses from IndexedDB here, so a
-// saved book reads with zero reader-side offline logic.
+// network fails (or a session cookie expires while offline), we rebuild those
+// exact /api/* responses from IndexedDB here, so a saved book reads with zero
+// reader-side offline logic.
 importScripts("/static/offline-idb.js");
 
-const CACHE = "storyteller-v35";   // bumped: universal per-kid vocab
+const CACHE = "storyteller-v36";   // bumped: Firebase Auth + static routing
 const SLOW_NET_MS = 4000;          // how long /api/* waits on the network before a saved copy wins
+
+// Hosts whose endpoints must always bypass service worker interception.
+const AUTH_BYPASS_HOSTS = [
+  "gstatic.com",
+  "googleapis.com",
+  "firebaseapp.com",
+  "accounts.google.com",
+];
 
 // The app shell, fetched at install time. Without this the cache only ever held
 // what happened to be requested while a previous worker was already in control --
@@ -51,8 +66,7 @@ a{display:inline-block;background:#7a5c3e;color:#fff;text-decoration:none;font-f
 <p>This page isn't saved on this device. Books you saved for offline reading are still available.</p>
 <a href="/">Go to your library</a></div></body></html>`;
 
-// Fill the cache up front. Skips anything the auth proxy bounced to its login
-// portal -- caching that would pin a sign-in page under "/" forever.
+// Fill the cache up front, skipping non-OK or redirected responses.
 async function precache() {
   const c = await caches.open(CACHE);
   await Promise.all(SHELL.map(async (path) => {
@@ -70,9 +84,18 @@ self.addEventListener("activate", (e) => e.waitUntil((async () => {
   await self.clients.claim();
 })()));
 
+function isAuthBypassUrl(url) {
+  if (url.pathname.startsWith("/__/")) return true;
+  if (url.pathname.startsWith("/api/auth/")) return true;
+  const host = url.hostname.toLowerCase();
+  for (const suffix of AUTH_BYPASS_HOSTS) {
+    if (host === suffix || host.endsWith("." + suffix)) return true;
+  }
+  return false;
+}
+
 // Cache only successful, same-origin, non-redirected responses (never a 202
-// "generating", never a login page the auth proxy redirected us to -- caching
-// that under an /api/* key is what makes a re-login show a stale library).
+// "generating", never auth endpoints, never 401/403).
 // The library listing is deliberately never cached: a stale copy served offline
 // makes the hub render every book on the server as if it were readable, hiding
 // the saved-books view and handing the user cards that die when tapped. Letting
@@ -80,14 +103,11 @@ self.addEventListener("activate", (e) => e.waitUntil((async () => {
 //
 // Cache-busted requests are skipped too. `dl=` (the offline download), `r=`
 // (image retry / manual refresh) are single-use by construction, so an entry
-// stored under one can never be matched again -- the reader asks for
-// .../image?v=<seg>, never .../image?v=<seg>&dl=3. Caching them wrote a second,
-// unreachable copy of every picture: a 21 MB book cost 43 MB of quota, 21 MB of
-// it dead weight. That matters beyond disk, since browsers evict per origin
-// under pressure and can take the saved books' IndexedDB with it.
+// stored under one can never be matched again -- caching them wastes quota.
 function cacheable(req) {
   const u = new URL(req.url);
   if (u.pathname === "/api/books") return false;
+  if (u.pathname.startsWith("/api/auth/") || u.pathname.startsWith("/__/")) return false;
   return !u.searchParams.has("dl") && !u.searchParams.has("r");
 }
 
@@ -102,25 +122,13 @@ function maybeCache(req, res) {
   return res;
 }
 
-// Tell every open page that an /api request bounced to the login portal, so the
-// shared auth overlay pops immediately -- crucial for <img> loads, which aren't
-// guarded fetches and so can never surface the sign-in prompt on their own.
-// The gate refuses an expired session two ways; see the header comment in
-// auth.js. A request the proxy can prove is not a navigation gets 401 with the
-// login URL on X-Auth-Login, and everything else gets a cross-origin 302 that
-// fetch follows into the sign-in page (res.redirected, never an /api body).
-// Returns the login URL, or null when this is a real response.
-function authBounce(res) {
-  if (!res) return null;
-  if (res.redirected) return res.url;
-  if (res.status !== 401 && res.status !== 403) return null;
-  try { return res.headers.get("X-Auth-Login"); } catch (_) { return null; }
-}
-
-async function notifyAuthBounce(loginUrl) {
+// Tell every open page that an /api request returned 401/403 so auth.js can
+// refresh the __session cookie or raise the Sign-in / Not-authorized modal --
+// especially important for <img> loads, which are not JS fetch() calls.
+async function notifyAuthRequired(status) {
   try {
     const cs = await self.clients.matchAll({ includeUncontrolled: true, type: "window" });
-    for (const c of cs) c.postMessage({ type: "auth-bounce", loginUrl });
+    for (const c of cs) c.postMessage({ type: "auth-required", status });
   } catch (_) {}
 }
 
@@ -140,6 +148,7 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
+  if (isAuthBypassUrl(url)) return;
   if (url.origin !== location.origin) return;
 
   if (url.pathname.startsWith("/api/")) {           // network-first
@@ -183,14 +192,18 @@ self.addEventListener("fetch", (e) => {
 async function apiFromNetwork(req, url) {
   try {
     const res = await fetch(req);
-    // Expired session. Treat it like being offline: serve the saved copy so
-    // a downloaded book keeps reading, and ping open pages to raise the
-    // sign-in overlay -- images can't do that themselves, they're <img>
-    // loads, not Auth.bounced fetches.
-    const login = authBounce(res);
-    if (login) {
-      notifyAuthBounce(login);
+    // 401: missing/expired __session cookie or ID token. Notify open pages so
+    // auth.js can silently resync __session (or show sign-in), while still
+    // serving any saved IndexedDB copy so offline books keep reading.
+    if (res.status === 401) {
+      notifyAuthRequired(401);
       return (await fromOffline(url)) || res;
+    }
+    // 403: authenticated account is not authorized. Notify open pages and
+    // return the 403 directly without masking it with cached data.
+    if (res.status === 403) {
+      notifyAuthRequired(403);
+      return res;
     }
     // A 202 means "not drawn yet". If we have the page saved offline, prefer
     // the saved image over the placeholder so a bake-in-progress book still

@@ -14,11 +14,12 @@ have to wait on a whole-book Batch-API bake (~1-2h) before it can build. Flow:
 Progress is tracked in the epub_jobs table so the settings UI can poll it and,
 when ready, offer the finished file for download.
 """
+import os
 import sys
 import time
 import traceback
 
-from . import batch_bake, db, epub
+from . import batch_bake, db, epub, jobs
 
 
 def _missing_pages(book_id) -> list[int]:
@@ -52,30 +53,30 @@ def build(book_id):
     _ensure_illustrated(book_id)
     db.epub_upsert(book_id, "building", detail="assembling EPUB…")
     res = epub.build_epub(book_id)
-    db.EPUB_DIR.mkdir(parents=True, exist_ok=True)
-    path = db.epub_path(book_id)
-    path.write_bytes(res["data"])
+    db.epub_save(book_id, res["data"])
     miss = len(res["pages_missing_image"])
     detail = f"{res['images']} illustrations, {res['chapters']} chapters"
     if miss:
         detail += f" ({miss} pages could not be illustrated)"
     db.epub_upsert(book_id, "ready", detail=detail, size=len(res["data"]))
-    print(f"[make_epub] book {book_id}: {path} "
+    print(f"[make_epub] book {book_id}: "
           f"{len(res['data']) / 1e6:.1f}MB, {res['images']} images, {miss} missing",
           flush=True)
 
 
 def main():
     book_id = int(sys.argv[1])
-    try:
-        build(book_id)
-    except Exception as ex:   # noqa: BLE001
-        traceback.print_exc()
-        db.epub_upsert(book_id, "failed", detail=f"{type(ex).__name__}: {str(ex)[:200]}")
-        db.job_finish(book_id, "epub", "failed", f"{type(ex).__name__}: {str(ex)[:200]}")
-        sys.exit(1)
-    else:
-        db.job_finish(book_id, "epub")
+    os.environ.setdefault("STORY_RUN", f"book:{book_id}")
+    with jobs.WorkerLogTee("epub", book_id):
+        try:
+            build(book_id)
+        except Exception as ex:   # noqa: BLE001
+            traceback.print_exc()
+            db.epub_upsert(book_id, "failed", detail=f"{type(ex).__name__}: {str(ex)[:200]}")
+            db.job_finish(book_id, "epub", "failed", f"{type(ex).__name__}: {str(ex)[:200]}")
+            sys.exit(1)
+        else:
+            db.job_finish(book_id, "epub")
 
 
 if __name__ == "__main__":

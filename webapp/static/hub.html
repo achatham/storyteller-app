@@ -124,7 +124,8 @@
   <h1>📖 Storyteller</h1>
   <div class="sub">Illustrated read-aloud editions — upload a book, then read it to your kids.
     · <a href="/history" style="color:var(--accent)">Reading history</a>
-    · <a href="/vocab" style="color:var(--accent)">Vocabulary</a></div>
+    · <a href="/vocab" style="color:var(--accent)">Vocabulary</a>
+    <span id="auth-bar" hidden> · <span id="auth-email"></span> · <a href="#" id="auth-signout" style="color:var(--accent)">Sign out</a></span></div>
   <button id="update" type="button">↻ New version — tap to update</button>
 </header>
 <main>
@@ -167,7 +168,7 @@
 <script>
 const $ = s => document.querySelector(s);
 const PROCESSING = ["queued","extracting","registry","roster","segmenting","roster_check","processing","warming"];
-const BUILD = "__BUILD__";   // front-end build this page was served with
+let BUILD = StoryRoute.buildId("__BUILD__");   // front-end build this page was served with
 
 // ---- "there is a newer build" pill -------------------------------------------
 // The service worker serves this page stale-while-revalidate, so the first load
@@ -180,18 +181,14 @@ const BUILD = "__BUILD__";   // front-end build this page was served with
 // it ever compares wrong, and a library that reloads itself under a child's finger
 // is worse than a stale one.
 async function checkVersion(){
-  if (!BUILD || BUILD.startsWith("__")) return;      // page served without a build id
   try {
     const r = await fetch("/api/version", {cache:"no-store"});
-    // Doubles as the session check. Resuming an installed PWA is not a load, so
-    // nothing else here talks to the network until the user taps something --
-    // this is the earliest moment a dead session can be surfaced, and surfacing
-    // it is what gives the app a way back in. Without it the first sign of
-    // trouble was a card that did nothing when tapped.
     if (Auth.bounced(r)) return;
     if (!r.ok) return;                                 // offline: nothing to offer
     const { version } = await r.json();
-    if (version && version !== BUILD) $("#update").classList.add("show");
+    if (!version) return;
+    if (!BUILD) { BUILD = version; return; }           // static hosting: baseline first seen build
+    if (version !== BUILD) $("#update").classList.add("show");
   } catch(_){}                                        // offline: nothing to offer
 }
 
@@ -338,7 +335,8 @@ async function refresh(){
     books = await r.json();
     if (!Array.isArray(books)) throw new Error("not signed in");
   } catch (e) {
-    // Offline/auth failure: rather than a dead overlay, show any books saved for
+    if (Auth.isBlocking()) return;
+    // Offline failure: rather than a dead overlay, show any books saved for
     // offline so the library is still usable with no connection.
     const saved = await Offline.list().catch(()=>[]);
     if (saved.length){
