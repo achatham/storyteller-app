@@ -277,6 +277,8 @@ class FirestoreStore:
         return changed
 
     def _normalize_book(self, d: dict[str, Any]) -> dict[str, Any]:
+        scene_counts = d.get("scene_counts")
+        scenes_done = int(scene_counts.get("done") or 0) if isinstance(scene_counts, dict) else None
         return {
             "id": int(d["id"]),
             "title": d.get("title"),
@@ -292,6 +294,10 @@ class FirestoreStore:
             "illustration_mode": d.get("illustration_mode") or "lazy",
             "kid_id": d.get("kid_id"),
             "created_at": d.get("created_at"),
+            "has_cover": bool(d.get("has_cover")),
+            "position": int(d.get("progress_position") or 0),
+            "position_at": float(d.get("progress_updated_at") or 0.0),
+            "scenes_done": scenes_done,
         }
 
     def get_book(self, book_id) -> dict | None:
@@ -2255,6 +2261,14 @@ class FirestoreStore:
         gkey = (snap.to_dict() or {}).get("gcs_key") if snap.exists else None
         ref.delete()
         self.storage.delete(gkey or storage_mod.continuity_key(book_id, review_id))
+
+    # ---------------- latency / perf logs ----------------
+
+    def write_perf_log(self, record: dict[str, Any]) -> None:
+        collection = os.environ.get("STORY_PERF_COLLECTION", "perf_logs").strip() or "perf_logs"
+        doc = dict(record)
+        doc.setdefault("ts", time.time())
+        self.client.collection(collection).add(doc)
 
 
 _store_lock = threading.Lock()

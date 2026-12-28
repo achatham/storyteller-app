@@ -162,10 +162,12 @@
     </form>
   </details>
 </main>
+<script src="/static/perf.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/offline-idb.js"></script>
 <script src="/static/offline.js"></script>
 <script>
+if (window.StoryPerf) StoryPerf.start("open_app");
 const $ = s => document.querySelector(s);
 const PROCESSING = ["queued","extracting","registry","roster","segmenting","roster_check","processing","warming"];
 let BUILD = StoryRoute.buildId("__BUILD__");   // front-end build this page was served with
@@ -209,7 +211,13 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function loadStyles(){
-  const styles = await (await fetch("/api/styles")).json();
+  const t0 = window.StoryPerf ? StoryPerf.now() : 0;
+  const r = await fetch("/api/styles");
+  if (window.StoryPerf) {
+    StoryPerf.recordServerTiming("styles", r);
+    StoryPerf.span("styles_fetch_ms", StoryPerf.now() - t0);
+  }
+  const styles = await r.json();
   $("#gallery").innerHTML = styles.map((s, i) => `
     <button type="button" class="styletile" data-key="${s.key}" onclick="pickStyle('${s.key}')">
       <span class="thumbwrap"><img loading="lazy" src="/api/styles/${s.key}/sample" alt="${s.label}"
@@ -218,6 +226,7 @@ async function loadStyles(){
       <span class="tlabel">${s.label}</span>
     </button>`).join("");
   if (styles[0]) pickStyle(styles[0].key);   // default selection
+  if (window.StoryPerf) StoryPerf.mark("styles_loaded");
 }
 
 function pickStyle(key){
@@ -325,11 +334,21 @@ async function markSaved(){
   } catch(_){}
 }
 
+let perfInitialLoad = true;
 async function refresh(){
   const el = $("#books");
+  const isFirst = perfInitialLoad;
+  perfInitialLoad = false;
   let books;
   try {
+    if (isFirst && window.StoryPerf) StoryPerf.mark("books_fetch_start");
+    const t0 = window.StoryPerf ? StoryPerf.now() : 0;
     const r = await fetch("/api/books", {cache: "no-store"});
+    if (isFirst && window.StoryPerf) {
+      StoryPerf.mark("books_fetch_end");
+      StoryPerf.span("books_fetch_ms", StoryPerf.now() - t0);
+      StoryPerf.recordServerTiming("books", r);
+    }
     if (Auth.bounced(r)) return;               // expired session -> sign-in overlay
     if (!r.ok) throw new Error("HTTP " + r.status);
     books = await r.json();
@@ -342,6 +361,12 @@ async function refresh(){
     if (saved.length){
       el.innerHTML = `<div class="empty" style="grid-column:1/-1">📴 Offline — showing your saved books.</div>`
         + saved.map(offlineCard).join("");
+      if (isFirst && window.StoryPerf) {
+        StoryPerf.meta("offline", true);
+        StoryPerf.meta("books", saved.length);
+        StoryPerf.mark("books_rendered");
+        StoryPerf.flush("offline");
+      }
       return;
     }
     Auth.fail({offline: true});
@@ -349,6 +374,11 @@ async function refresh(){
   }
   el.innerHTML = books.length ? books.map(card).join("")
     : `<div class="empty">No books yet — add one below.</div>`;
+  if (isFirst && window.StoryPerf) {
+    StoryPerf.meta("books", books.length);
+    StoryPerf.mark("books_rendered");
+    StoryPerf.flush("books_rendered");
+  }
   markSaved();
   if (books.some(b => PROCESSING.includes(b.status) || b.status === "baking")) setTimeout(refresh, 2500);
 }

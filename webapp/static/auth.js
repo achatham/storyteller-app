@@ -375,7 +375,11 @@
         if (res.ok) {
           lastSyncedToken = token;
           lastSyncedAt = Date.now();
+          writeSyncedSession(user.uid);
           return { ok: true, status: res.status, token };
+        }
+        if (res.status === 401 || res.status === 403) {
+          clearSyncedSession();
         }
         let body = null;
         try { body = await res.clone().json(); } catch (_) {}
@@ -393,6 +397,51 @@
     }
   }
 
+  const SESSION_SYNC_KEY = "auth:session_synced";
+  const REDIRECT_PENDING_KEY = "auth:redirect_pending";
+
+  function readSyncedSession(uid) {
+    try {
+      const raw = localStorage.getItem(SESSION_SYNC_KEY);
+      if (!raw) return false;
+      const rec = JSON.parse(raw);
+      return !!(rec && rec.uid === uid && (Date.now() - (rec.at || 0)) < SESSION_RESYNC_MS);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function writeSyncedSession(uid) {
+    try {
+      localStorage.setItem(SESSION_SYNC_KEY, JSON.stringify({ uid, at: Date.now() }));
+    } catch (_) {}
+  }
+
+  function clearSyncedSession() {
+    try { localStorage.removeItem(SESSION_SYNC_KEY); } catch (_) {}
+  }
+
+  function isRedirectPending() {
+    try { return sessionStorage.getItem(REDIRECT_PENDING_KEY) === "1"; } catch (_) { return false; }
+  }
+
+  function setRedirectPending(on) {
+    try {
+      if (on) sessionStorage.setItem(REDIRECT_PENDING_KEY, "1");
+      else sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+    } catch (_) {}
+  }
+
+  function _pNow() {
+    return (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+  }
+  function _pSpan(name, t0) {
+    if (window.StoryPerf) window.StoryPerf.span(name, _pNow() - t0);
+  }
+  function _pMark(name) {
+    if (window.StoryPerf) window.StoryPerf.mark(name);
+  }
+
   let userSeq = 0;
   async function handleUserChange(user) {
     const seq = ++userSeq;
@@ -402,6 +451,7 @@
     if (!user) {
       lastSyncedToken = null;
       lastSyncedAt = 0;
+      clearSyncedSession();
       if (navigator.onLine === false) {
         setState("offline_bypass", { email: null });
       } else {
@@ -410,48 +460,84 @@
       return;
     }
 
+    // Fast path: if this same user already synced __session recently in another
+    // page/tab, unblock /api/* fetches immediately (they carry Authorization: Bearer
+    // and the existing HttpOnly __session cookie; 401 retry re-syncs if ever stale).
+    if (readSyncedSession(user.uid)) {
+      lastError = "";
+      lastSyncedAt = Date.now();
+      if (window.StoryPerf) window.StoryPerf.meta("auth_session_cached", true);
+      _pMark("auth_ready");
+      setState("signed_in", { email: user.email || currentEmail });
+      return;
+    }
+
+    const tSync = _pNow();
     const synced = await syncSession(user, false);
+    _pSpan("auth_session_sync_ms", tSync);
     if (seq !== userSeq) return; // superseded by a newer auth event
 
     if (synced.ok) {
       lastError = "";
+      writeSyncedSession(user.uid);
+      _pMark("auth_ready");
       setState("signed_in", { email: user.email || currentEmail });
     } else if (synced.status === 403) {
+      clearSyncedSession();
       const email = (synced.body && synced.body.email) || user.email || currentEmail;
       lastError = "";
       setState("forbidden", { email });
     } else if (synced.status === 0) {
       // Network unreachable while we hold a persisted Firebase user: allow SW/IndexedDB offline reading.
+      _pMark("auth_ready");
       setState("offline_bypass", { email: user.email || currentEmail });
     } else {
+      clearSyncedSession();
       lastError = "";
       setState("signed_out", { email: null });
     }
   }
 
   function ensureBoot() {
-    if (!USE_FIREBASE) return Promise.resolve(snapshot());
+    if (!USE_FIREBASE) {
+      _pMark("auth_ready");
+      return Promise.resolve(snapshot());
+    }
     if (bootPromise) return bootPromise;
 
     bootPromise = (async () => {
+      const tBoot = _pNow();
       if (navigator.onLine === false) {
+        _pMark("auth_ready");
         setState("offline_bypass");
         return snapshot();
       }
       try {
+        const tSdk = _pNow();
         const { authMod, auth } = await loadFirebaseSdk();
+        _pSpan("auth_sdk_ms", tSdk);
 
-        // Process any signInWithRedirect return BEFORE deciding signed_out.
-        try {
-          await withTimeout(authMod.getRedirectResult(auth), SDK_LOAD_TIMEOUT_MS);
-        } catch (err) {
-          if (err && err.code && err.code !== "auth/no-auth-event") {
-            lastError = friendlyError(err);
+        // Only check getRedirectResult() when this session actually started a redirect sign-in.
+        if (isRedirectPending()) {
+          const tRedir = _pNow();
+          try {
+            await withTimeout(authMod.getRedirectResult(auth), SDK_LOAD_TIMEOUT_MS);
+          } catch (err) {
+            if (err && err.code && err.code !== "auth/no-auth-event") {
+              lastError = friendlyError(err);
+            }
+          } finally {
+            setRedirectPending(false);
           }
+          _pSpan("auth_redirect_ms", tRedir);
+        } else if (window.StoryPerf) {
+          window.StoryPerf.meta("auth_redirect_skipped", true);
         }
 
         if (typeof auth.authStateReady === "function") {
+          const tState = _pNow();
           await withTimeout(auth.authStateReady(), SDK_LOAD_TIMEOUT_MS);
+          _pSpan("auth_state_ready_ms", tState);
         }
 
         await new Promise((resolve) => {
@@ -464,9 +550,11 @@
             }
           });
         });
+        _pSpan("auth_boot_ms", tBoot);
       } catch (err) {
         if (!fbAuth) {
           // Offline or dead Wi-Fi prevented loading Firebase SDK: let SW / IndexedDB handle offline books.
+          _pMark("auth_ready");
           setState("offline_bypass");
         } else {
           lastError = friendlyError(err);
@@ -515,6 +603,7 @@
         const code = (err && err.code) || "";
         if (REDIRECT_FALLBACK_CODES.has(code)) {
           lastError = "";
+          setRedirectPending(true);
           await authMod.signInWithRedirect(auth, provider);
           return;
         }
@@ -539,6 +628,7 @@
     lastSyncedToken = null;
     lastSyncedAt = 0;
     lastError = "";
+    clearSyncedSession();
 
     try {
       await rawFetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });

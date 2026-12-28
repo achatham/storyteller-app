@@ -21,7 +21,7 @@
 // reader-side offline logic.
 importScripts("/static/offline-idb.js");
 
-const CACHE = "storyteller-v36";   // bumped: Firebase Auth + static routing
+const CACHE = "storyteller-v37";   // bumped: latency logging (perf.js)
 const SLOW_NET_MS = 4000;          // how long /api/* waits on the network before a saved copy wins
 
 // Hosts whose endpoints must always bypass service worker interception.
@@ -41,6 +41,7 @@ const AUTH_BYPASS_HOSTS = [
 // HTML is stored in IndexedDB by the download (offline.js), which is never wiped.
 const SHELL = [
   "/",
+  "/static/perf.js",
   "/static/auth.js",
   "/static/markup.js",
   "/static/offline-idb.js",

@@ -53,7 +53,7 @@ from fastapi.staticfiles import StaticFiles
 from pipeline import costs
 from pipeline.config import STYLES
 
-from . import auth, bake_progress, continuity, cover, db, define, flow, jobs, lemma, scene, srs, storage
+from . import auth, bake_progress, continuity, cover, db, define, flow, jobs, lemma, perf, scene, srs, storage
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 
@@ -236,6 +236,9 @@ def _shutdown_local_jobs():
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _resume_interrupted_work()
+    if db.is_firestore():
+        from . import db_firestore
+        perf.set_sink(db_firestore.get_store().write_perf_log)
     # words saved before headwords existed get one now (a model call each, so
     # off the startup path; a no-op once they all have one)
     asyncio.get_running_loop().run_in_executor(None, _safe_backfill)
@@ -251,12 +254,59 @@ app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 @app.middleware("http")
 async def require_auth(request: Request, call_next):
-    principal, err = auth.authenticate_request(request)
+    with perf.span("auth"):
+        principal, err = auth.authenticate_request(request)
     if err is not None:
         return err
     request.state.user_email = (principal or {}).get("email")
     request.state.auth_kind = (principal or {}).get("kind")
     return await call_next(request)
+
+
+def _should_log_perf(path: str) -> bool:
+    if path == "/api/perf" or path.startswith("/static/"):
+        return False
+    return (
+        path.startswith("/api/")
+        or path == "/"
+        or path.startswith("/book/")
+        or path.startswith("/read/")
+    )
+
+
+@app.middleware("http")
+async def measure_latency(request: Request, call_next):
+    path = request.url.path
+    if not _should_log_perf(path):
+        return await call_next(request)
+    timer = perf.RequestTimer(cold_start=perf.claim_cold_start())
+    token = perf.bind(timer)
+    response = None
+    try:
+        response = await call_next(request)
+        return response
+    finally:
+        total_ms = timer.total_ms()
+        perf.reset(token)
+        if response is not None:
+            response.headers["Server-Timing"] = timer.server_timing_header(total_ms)
+        record = {
+            "side": "server",
+            "method": request.method,
+            "path": path,
+            "status": response.status_code if response is not None else 500,
+            "total_ms": round(total_ms, 1),
+            "cold_start": timer.cold_start,
+        }
+        if timer.spans:
+            record["spans"] = timer.rounded_spans()
+        if timer.counts:
+            multi = {k: v for k, v in timer.counts.items() if v > 1}
+            if multi:
+                record["counts"] = multi
+        if timer.meta:
+            record["meta"] = timer.meta
+        perf.emit(record)
 
 
 # Security headers run outermost (FastAPI executes middlewares in reverse order
@@ -283,6 +333,51 @@ def api_health():
     }
 
 
+@app.post("/api/perf")
+def api_perf(body: dict | None = Body(None)):
+    """Receive compact client-side latency measurements for app/book open flows."""
+    if not isinstance(body, dict):
+        return {"ok": True}
+    flow = str(body.get("flow") or "")[:40]
+    if not flow:
+        return {"ok": True}
+    record: dict = {
+        "side": "client",
+        "flow": flow,
+    }
+    if isinstance(body.get("book_id"), int):
+        record["book_id"] = body["book_id"]
+    if isinstance(body.get("total_ms"), (int, float)):
+        record["total_ms"] = round(float(body["total_ms"]), 1)
+    marks = body.get("marks")
+    if isinstance(marks, dict):
+        record["marks"] = {
+            str(k)[:40]: round(float(v), 1)
+            for k, v in list(marks.items())[:40]
+            if isinstance(v, (int, float))
+        }
+    spans = body.get("spans")
+    if isinstance(spans, dict):
+        record["spans"] = {
+            str(k)[:40]: round(float(v), 1)
+            for k, v in list(spans.items())[:40]
+            if isinstance(v, (int, float))
+        }
+    meta = body.get("meta")
+    if isinstance(meta, dict):
+        clean_meta = {}
+        for k, v in list(meta.items())[:20]:
+            ks = str(k)[:40]
+            if isinstance(v, (bool, int, float)):
+                clean_meta[ks] = round(v, 1) if isinstance(v, float) else v
+            elif isinstance(v, str):
+                clean_meta[ks] = v[:80]
+        if clean_meta:
+            record["meta"] = clean_meta
+    perf.emit(record)
+    return {"ok": True}
+
+
 @app.get("/api/auth/me")
 def api_auth_me(request: Request):
     return {
@@ -302,7 +397,8 @@ async def api_auth_session(request: Request, body: dict | None = Body(None)):
         token = str(body.get("idToken") or body.get("id_token") or "").strip()
     if not token:
         token = auth.extract_bearer(request) or ""
-    email, cookie, err = await asyncio.to_thread(auth.mint_session_from_id_token, token)
+    with perf.span("mint_session"):
+        email, cookie, err = await asyncio.to_thread(auth.mint_session_from_id_token, token)
     if err is not None:
         return err
     resp = JSONResponse({"ok": True, "email": email, "auth_mode": mode})
@@ -518,7 +614,8 @@ def _image_response(data: bytes, request: Request) -> Response:
 
 @app.get("/api/styles")
 def api_styles():
-    have = db.styles_with_samples()
+    with perf.span("styles_with_samples"):
+        have = db.styles_with_samples()
     return [{"key": k, "label": k.replace("_", " "), "sample_ready": k in have}
             for k in STYLES]
 
@@ -546,19 +643,32 @@ async def api_style_sample(key: str, request: Request):
 @app.get("/api/books")
 def api_books():
     out = []
-    covered = db.books_with_covers()
-    for b in db.list_books():
-        sp = db.scene_progress(b["id"])
+    use_fs = db.is_firestore()
+    if use_fs:
+        covered = set()
+    else:
+        with perf.span("covers"):
+            covered = db.books_with_covers()
+    with perf.span("list_books"):
+        books = db.list_books()
+    perf.set_meta("books", len(books))
+    for b in books:
+        scenes_done = b.get("scenes_done")
+        if scenes_done is None:
+            with perf.span("scene_progress"):
+                scenes_done = db.scene_progress(b["id"]).get("done", 0)
+        has_cover = bool(b["has_cover"]) if "has_cover" in b else (b["id"] in covered)
         row = {
             "id": b["id"], "title": b["title"] or b["filename"] or "Untitled",
             "author": b["author"], "style": b["style"], "status": b["status"],
             "detail": b["detail"], "num_pages": b["num_pages"],
             "position": b["position"], "read_at": b["read_at"],
-            "scenes_done": sp.get("done", 0),
-            "has_cover": b["id"] in covered,
+            "scenes_done": scenes_done,
+            "has_cover": has_cover,
         }
         if b["status"] == "baking":   # what the bake is doing + a rough time left
-            st = bake_progress.status(b["id"])
+            with perf.span("bake_status"):
+                st = bake_progress.status(b["id"])
             row["bake"] = {"headline": st.get("headline"), "eta": st.get("eta"),
                            "done_pages": st.get("done_pages"), "total_pages": st.get("total_pages")}
         out.append(row)
@@ -598,28 +708,86 @@ async def api_upload(request: Request, file: UploadFile = File(...), title: str 
     return {"id": book_id}
 
 
+def _timed_call(timer: perf.RequestTimer | None, name: str, fn, *args):
+    if timer is None:
+        return fn(*args)
+    t0 = time.perf_counter()
+    try:
+        return fn(*args)
+    finally:
+        timer.add_span(name, (time.perf_counter() - t0) * 1000.0)
+
+
 @app.get("/api/books/{book_id}")
-def api_book(book_id: int):
-    b = db.get_book(book_id)
+async def api_book(book_id: int):
+    timer = perf.current()
+    perf.set_meta("book_id", book_id)
+    with perf.span("get_book"):
+        b = await asyncio.to_thread(db.get_book, book_id)
     if not b:
         raise HTTPException(404, "no such book")
+
+    def _load_bake():
+        bk = db.bake_get(book_id)
+        if not bk:
+            return None
+        return {
+            "status": bk["status"],
+            "round": bk["round"],
+            "total_pages": bk["total_pages"],
+            "done_pages": db.bps_counts(book_id).get("done", 0),
+        }
+
+    tasks = [
+        asyncio.to_thread(_timed_call, timer, "chapters", db.get_chapters, book_id),
+        asyncio.to_thread(_timed_call, timer, "jobs", db.jobs_for_book, book_id),
+        asyncio.to_thread(_timed_call, timer, "bake", _load_bake),
+    ]
+    need_progress = "position" not in b or "position_at" not in b
+    need_scenes = b.get("scenes_done") is None
+    if need_progress:
+        tasks.append(
+            asyncio.to_thread(
+                _timed_call, timer, "progress",
+                lambda: (db.get_progress(book_id), db.get_progress_at(book_id)),
+            )
+        )
+    if need_scenes:
+        tasks.append(
+            asyncio.to_thread(
+                _timed_call, timer, "scene_progress",
+                lambda: db.scene_progress(book_id).get("done", 0),
+            )
+        )
+
+    results = await asyncio.gather(*tasks)
+    chapters, book_jobs, bake_info = results[0], results[1], results[2]
+    idx = 3
+    if need_progress:
+        position, position_at = results[idx]
+        idx += 1
+    else:
+        position, position_at = b["position"], b["position_at"]
+    if need_scenes:
+        scenes_done = results[idx]
+    else:
+        scenes_done = b["scenes_done"]
+
+    perf.set_meta("chapters", len(chapters))
     return {
         "id": b["id"], "title": b["title"] or b["filename"] or "Untitled",
         "author": b["author"], "style": b["style"], "status": b["status"],
         "detail": b["detail"], "num_pages": b["num_pages"],
         "seg_ver": b["seg_ver"] if "seg_ver" in b.keys() else 0,
         "words_per_page": b["words_per_page"],
-        "position": db.get_progress(book_id),
-        "position_at": db.get_progress_at(book_id),
-        "chapters": db.get_chapters(book_id),
-        "scenes_done": db.scene_progress(book_id).get("done", 0),
+        "position": position,
+        "position_at": position_at,
+        "chapters": chapters,
+        "scenes_done": scenes_done,
         "illustration_mode": b["illustration_mode"] if "illustration_mode" in b.keys() else "lazy",
         "kid_id": b.get("kid_id"),
-        "jobs": db.jobs_for_book(book_id),
-        "bake": (lambda bk: {"status": bk["status"], "round": bk["round"],
-                             "total_pages": bk["total_pages"],
-                             "done_pages": db.bps_counts(book_id).get("done", 0)}
-                 if bk else None)(db.bake_get(book_id)),
+        "jobs": book_jobs,
+        "bake": bake_info,
     }
 
 
@@ -865,10 +1033,15 @@ def api_cover(book_id: int, request: Request):
     generates: a cover needs roster sheets and the pro model, which is far too
     slow/expensive to do inside a library-grid image request. The library shows a
     placeholder for a book without one; POST to this URL to draw it."""
-    data = db.get_cover(book_id)
+    perf.set_meta("book_id", book_id)
+    with perf.span("get_cover"):
+        data = db.get_cover(book_id)
     if not data:
         raise HTTPException(404, "no cover")
-    return _image_response(data, request)
+    perf.set_meta("bytes", len(data))
+    resp = _image_response(data, request)
+    perf.set_meta("not_modified", resp.status_code == 304)
+    return resp
 
 
 @app.post("/api/books/{book_id}/cover")
@@ -981,11 +1154,16 @@ def api_book_cost(book_id: int):
 
 @app.get("/api/books/{book_id}/pages")
 def api_pages(book_id: int):
-    b = db.get_book(book_id)
+    perf.set_meta("book_id", book_id)
+    with perf.span("get_book"):
+        b = db.get_book(book_id)
     if not b:
         raise HTTPException(404, "no such book")
+    with perf.span("get_pages"):
+        pages = db.get_pages(book_id)
+    perf.set_meta("pages", len(pages))
     return [{"idx": p["idx"], "chapter": p["chapter_idx"], "title": p["title"],
-             "text": p["read_text"]} for p in db.get_pages(book_id)]
+             "text": p["read_text"]} for p in pages]
 
 
 
@@ -994,17 +1172,23 @@ def api_pages(book_id: int):
 def api_chapter_flow(book_id: int, idx: int):
     """A chapter as an ordered stream of nodes (text runs + image placeholders at
     their in-text anchors) for the flowed/paginated reader."""
-    book = db.get_book(book_id)
+    perf.set_meta("book_id", book_id)
+    perf.set_meta("chapter", idx)
+    with perf.span("get_book"):
+        book = db.get_book(book_id)
     if not book:
         raise HTTPException(404, "no such book")
-    chapters = db.get_chapters(book_id)
+    with perf.span("chapters"):
+        chapters = db.get_chapters(book_id)
     ch = next((c for c in chapters if c["idx"] == idx), None)
     if not ch:
         raise HTTPException(404, "no such chapter")
     seg = book["seg_ver"] if "seg_ver" in book.keys() else 0
-    nodes = flow.chapter_nodes(
-        book_id, idx,
-        src_for=lambda p: f"/api/books/{book_id}/pages/{p['idx']}/image?v={seg}")
+    with perf.span("chapter_nodes"):
+        nodes = flow.chapter_nodes(
+            book_id, idx,
+            src_for=lambda p: f"/api/books/{book_id}/pages/{p['idx']}/image?v={seg}")
+    perf.set_meta("nodes", len(nodes))
     return {"book_id": book_id, "idx": idx, "title": ch["title"],
             "num_chapters": len(chapters), "nodes": nodes}
 
@@ -1412,7 +1596,10 @@ def api_scene_trace(book_id: int, idx: int):
 
 @app.get("/api/books/{book_id}/pages/{idx}/image")
 async def api_scene_image(book_id: int, idx: int, request: Request):
-    book = db.get_book(book_id)
+    perf.set_meta("book_id", book_id)
+    perf.set_meta("page", idx)
+    with perf.span("get_book"):
+        book = db.get_book(book_id)
     if not book:
         raise HTTPException(404, "no such book")
     # A whole-book bake ('baking') is readable: pages already illustrated serve
@@ -1420,20 +1607,31 @@ async def api_scene_image(book_id: int, idx: int, request: Request):
     # unready states (uploading/segmenting) block.
     if book["status"] not in ("ready", "baking"):
         raise HTTPException(409, f"book not ready ({book['status']})")
-    if not db.get_page(book_id, idx):
+    with perf.span("get_page"):
+        page = db.get_page(book_id, idx)
+    if not page:
         raise HTTPException(404, "no such page")
-    data = await asyncio.to_thread(db.scene_data, book_id, idx)
-    schedule_prefetch(book_id, idx + 1, PREFETCH, book["num_pages"])
+    with perf.span("scene_data"):
+        data = await asyncio.to_thread(db.scene_data, book_id, idx)
+    with perf.span("prefetch_check"):
+        schedule_prefetch(book_id, idx + 1, PREFETCH, book["num_pages"])
     if data:
-        return _image_response(data, request)
+        perf.set_meta("hit", True)
+        perf.set_meta("bytes", len(data))
+        resp = _image_response(data, request)
+        perf.set_meta("not_modified", resp.status_code == 304)
+        return resp
+    perf.set_meta("hit", False)
     # Not drawn yet: a scene takes ~30-40s (sheets + critic + revise). Don't hold the
     # connection that long (it trips reverse-proxy timeouts and stalls reading-ahead).
     # Tell the client to poll; it shows a placeholder meanwhile. During a bake the
     # batch subprocess owns this page, so DON'T start a competing interactive render --
     # just let the reader poll until the bake stores it.
-    if book["status"] != "baking" and \
-            await asyncio.to_thread(db.scene_status, book_id, idx) != "generating":
-        asyncio.create_task(_safe_ensure(book_id, idx))
+    if book["status"] != "baking":
+        with perf.span("scene_status"):
+            st = await asyncio.to_thread(db.scene_status, book_id, idx)
+        if st != "generating":
+            asyncio.create_task(_safe_ensure(book_id, idx))
     return Response(status_code=202, headers={"Retry-After": "2", "Cache-Control": "no-store"})
 
 
@@ -1529,11 +1727,17 @@ def api_book_vocab(book_id: int):
     """What the reader needs for vocab: the kids, this book's default kid, and
     the words to highlight (the default kid's words across all books, or all
     saved words for a shared book)."""
-    b = db.get_book(book_id)
+    perf.set_meta("book_id", book_id)
+    with perf.span("get_book"):
+        b = db.get_book(book_id)
     if not b:
         raise HTTPException(404, "no such book")
-    return {"kids": db.kids_list(), "kid_id": b.get("kid_id"),
-            "words": db.vocab_words_for_reader(book_id)}
+    with perf.span("kids_list"):
+        kids = db.kids_list()
+    with perf.span("vocab_words"):
+        words = db.vocab_words_for_reader(book_id)
+    perf.set_meta("words", len(words))
+    return {"kids": kids, "kid_id": b.get("kid_id"), "words": words}
 
 
 @app.post("/api/books/{book_id}/vocab")

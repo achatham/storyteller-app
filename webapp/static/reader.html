@@ -138,6 +138,7 @@
   </div>
 </div>
 <div id="splash"><div class="ring"></div><span id="splashmsg">Loading…</span></div>
+<script src="/static/perf.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/markup.js"></script>
 <script src="/static/offline-idb.js"></script>
@@ -145,6 +146,7 @@
 <script src="/static/vocab.js"></script>
 <script>
 const BOOK_ID = StoryRoute.bookId("__BOOK_ID__");
+if (window.StoryPerf) StoryPerf.start("open_reader", { bookId: BOOK_ID });
 const INIT_PAGE = StoryRoute.page("__PAGE__", -1);
 // Markup.toHtml renders the book's own formatting; an offline copy saved before
 // markup.js existed falls back to flat paragraphs rather than a blank page.
@@ -163,7 +165,14 @@ async function boot(){
   if (BOOK_ID == null){ $("#splashmsg").textContent = "Missing book ID"; return; }
   let meta;
   try {
+    if (window.StoryPerf) StoryPerf.mark("meta_fetch_start");
+    const tMeta = window.StoryPerf ? StoryPerf.now() : 0;
     const r = await fetch(API);
+    if (window.StoryPerf) {
+      StoryPerf.mark("meta_fetch_end");
+      StoryPerf.span("meta_fetch_ms", StoryPerf.now() - tMeta);
+      StoryPerf.recordServerTiming("book", r);
+    }
     if (Auth.bounced(r)) return;   // unauthenticated/forbidden -> auth modal
     if (!r.ok) throw new Error("HTTP " + r.status);
     meta = await r.json();
@@ -180,7 +189,15 @@ async function boot(){
   DATA.title = meta.title;
   DATA.segVer = meta.seg_ver || 0;
   DATA.chapters = meta.chapters || [];
-  DATA.pages = await (await fetch(API + "/pages")).json();
+  if (window.StoryPerf) StoryPerf.mark("pages_fetch_start");
+  const tPages = window.StoryPerf ? StoryPerf.now() : 0;
+  const pr = await fetch(API + "/pages");
+  if (window.StoryPerf) {
+    StoryPerf.mark("pages_fetch_end");
+    StoryPerf.span("pages_fetch_ms", StoryPerf.now() - tPages);
+    StoryPerf.recordServerTiming("pages", pr);
+  }
+  DATA.pages = await pr.json();
   // Reading position syncs across devices through the server; localStorage is a
   // per-device cache. Resume from whichever was written most recently, so opening
   // the book on another device picks up where you actually left off (while an
@@ -201,6 +218,12 @@ async function boot(){
     `<option value="${c.first_page}">${c.title}</option>`).join("");
   $("#splash").classList.add("hidden");
   render();
+  if (window.StoryPerf) {
+    StoryPerf.meta("start_page", state.i);
+    StoryPerf.meta("num_pages", DATA.pages.length);
+    StoryPerf.mark("text_ready");
+    StoryPerf.scheduleFlush(5000);
+  }
 }
 
 let saveTimer = null;
@@ -233,6 +256,7 @@ function prefetchAhead(){
 }
 
 let curReq = 0;
+let perfFirstImage = true;
 function render(){
   const p = DATA.pages[state.i];
   const img = $("img"), spin = $("#spinner");
@@ -241,7 +265,16 @@ function render(){
   spin.classList.remove("hidden");
   $("#spinmsg").textContent = "drawing this page…";
   let tries = 0;
-  img.onload = () => { if (req===curReq){ img.classList.remove("loading"); spin.classList.add("hidden"); } };
+  img.onload = () => {
+    if (req===curReq){ img.classList.remove("loading"); spin.classList.add("hidden"); }
+    if (perfFirstImage) {
+      perfFirstImage = false;
+      if (window.StoryPerf) {
+        StoryPerf.mark("first_image_loaded");
+        StoryPerf.flush("first_image_loaded");
+      }
+    }
+  };
   // the endpoint returns 202 while it renders in the background (~30-40s) -> poll
   img.onerror = () => {
     if (req !== curReq) return;

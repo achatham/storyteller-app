@@ -132,6 +132,7 @@
 </div></div>
 <div id="zoom" hidden><img alt=""></div>
 <div id="splash">Loading…</div>
+<script src="/static/perf.js"></script>
 <script src="/static/auth.js"></script>
 <script src="/static/markup.js"></script>
 <script src="/static/offline-idb.js"></script>
@@ -139,6 +140,7 @@
 <script src="/static/vocab.js"></script>
 <script>
 const BOOK_ID = StoryRoute.bookId("__BOOK_ID__");
+if (window.StoryPerf) StoryPerf.start("open_book", { bookId: BOOK_ID });
 let BUILD = StoryRoute.buildId("__BUILD__");   // front-end build this page was served with
 const API = "/api/books/" + BOOK_ID;
 const $ = s => document.querySelector(s);
@@ -172,7 +174,14 @@ async function boot(){
       .catch(() => {});
   }
   try {
+    if (window.StoryPerf) StoryPerf.mark("meta_fetch_start");
+    const tMeta = window.StoryPerf ? StoryPerf.now() : 0;
     const r = await fetch(API);
+    if (window.StoryPerf) {
+      StoryPerf.mark("meta_fetch_end");
+      StoryPerf.span("meta_fetch_ms", StoryPerf.now() - tMeta);
+      StoryPerf.recordServerTiming("book", r);
+    }
     if (Auth.bounced(r)) return;   // unauthenticated/forbidden -> auth modal
     if (!r.ok) throw new Error("HTTP " + r.status);
     META = await r.json();
@@ -195,6 +204,10 @@ async function boot(){
     const at = posToChapterFrac(META.position || 0);
     start = { ch: at.ch, page: 0 }; startFrac = at.frac;
   }
+  if (window.StoryPerf) {
+    StoryPerf.meta("start_ch", start.ch || 0);
+    StoryPerf.meta("status", META.status);
+  }
   $("#splash").hidden = true;
   applyAnim();
   applyFont();
@@ -209,13 +222,23 @@ async function boot(){
 // had registered. A failed fetch is forgotten so the next attempt retries it.
 const chapterCache = new Map();   // idx -> Promise<chapter flow>
 const CHAPTER_TIMEOUT_MS = 20000;
+let perfFirstChapter = true;
 function fetchChapter(ci){
   if (chapterCache.has(ci)) return chapterCache.get(ci);
+  const trackFirst = perfFirstChapter;
+  perfFirstChapter = false;
   const p = (async () => {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), CHAPTER_TIMEOUT_MS);
     try {
+      if (trackFirst && window.StoryPerf) StoryPerf.mark("chapter_fetch_start");
+      const tCh = trackFirst && window.StoryPerf ? StoryPerf.now() : 0;
       const r = await fetch(`${API}/chapter/${ci}`, { signal: ctl.signal });
+      if (trackFirst && window.StoryPerf) {
+        StoryPerf.mark("chapter_fetch_end");
+        StoryPerf.span("chapter_fetch_ms", StoryPerf.now() - tCh);
+        StoryPerf.recordServerTiming("chapter", r);
+      }
       if (Auth.bounced(r)) throw new Error("signed out");
       if (!r.ok) throw new Error("HTTP " + r.status);
       return await r.json();
@@ -277,7 +300,9 @@ async function loadChapter(ci, toPage, frac){
   prefetchChapters();
 }
 
+let perfFirstImage = true;
 async function showChapter(ci, data, toPage, frac){
+  const isInitial = CH < 0;
   CH = ci;
   const flow = $("#flow");
   setX(0, false);   // jump (no transition) to the start so a new chapter doesn't
@@ -287,7 +312,7 @@ async function showChapter(ci, data, toPage, frac){
     if (n.type === "text")
       html.push(renderText(n.text));   // the book's own italics/headings/verse
     else
-      html.push(`<figure><img alt="${esc(n.alt||"")}" data-src="${n.src}" onload="this.classList.add('on')" onerror="imgRetry(this)"></figure>`);
+      html.push(`<figure><img alt="${esc(n.alt||"")}" data-src="${n.src}" onload="this.classList.add('on');if(window.perfOnFirstImage)perfOnFirstImage(this)" onerror="imgRetry(this)"></figure>`);
   }
   flow.innerHTML = html.join("");
   $("#chap").value = ci;
@@ -295,9 +320,32 @@ async function showChapter(ci, data, toPage, frac){
   imgs = [...flow.querySelectorAll("img")];
   await new Promise(r => requestAnimationFrame(()=>requestAnimationFrame(r)));
   paginate();
+  if (isInitial && window.StoryPerf) {
+    StoryPerf.mark("paginate_done");
+    StoryPerf.meta("chapter_pages", pages);
+  }
   const target = frac != null ? Math.round(frac * (pages - 1))
                               : (toPage === -1 ? pages-1 : Math.min(toPage||0, pages-1));
   goPage(target, true);
+  if (isInitial && window.StoryPerf) {
+    StoryPerf.mark("text_ready");
+    StoryPerf.meta("start_page", target);
+    const hasPendingImg = imgs.some(im => !!im.getAttribute("src"));
+    if (!hasPendingImg) {
+      StoryPerf.flush("text_ready_no_img");
+    } else {
+      StoryPerf.scheduleFlush(5000);
+    }
+  }
+}
+
+function perfOnFirstImage(im){
+  if (!perfFirstImage) return;
+  perfFirstImage = false;
+  if (window.StoryPerf) {
+    StoryPerf.mark("first_image_loaded");
+    StoryPerf.flush("first_image_loaded");
+  }
 }
 
 function esc(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
@@ -357,8 +405,14 @@ function loadVisibleImages(){
   for (const im of imgs){
     const r = im.getBoundingClientRect();
     const near = r.right > -1.5*W && r.left < 2.5*W;   // current spread +/- ~1.5 screens
-    if (near && im.dataset.src && !im.src) im.src = im.dataset.src;   // request once
-    if (im.complete && im.naturalWidth) im.classList.add("on");       // cached/loaded -> show
+    if (near && im.dataset.src && !im.src) {
+      if (perfFirstImage && window.StoryPerf) StoryPerf.mark("first_image_requested");
+      im.src = im.dataset.src;   // request once
+    }
+    if (im.complete && im.naturalWidth) {
+      im.classList.add("on");       // cached/loaded -> show
+      perfOnFirstImage(im);
+    }
   }
 }
 // The image endpoint returns 202 while the server renders the page in the
