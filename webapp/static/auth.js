@@ -411,6 +411,17 @@
     }
   }
 
+  function hasFreshSyncedSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_SYNC_KEY);
+      if (!raw) return false;
+      const rec = JSON.parse(raw);
+      return !!(rec && rec.uid && (Date.now() - (rec.at || 0)) < SESSION_RESYNC_MS);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function writeSyncedSession(uid) {
     try {
       localStorage.setItem(SESSION_SYNC_KEY, JSON.stringify({ uid, at: Date.now() }));
@@ -725,16 +736,25 @@
       return rawFetch(input, init);
     }
 
-    await waitForApiAuth(init && init.signal);
+    const usedCookieFastPath = state === "booting" && hasFreshSyncedSession();
+    if (usedCookieFastPath) {
+      if (window.StoryPerf) window.StoryPerf.meta("auth_cookie_fastpath", true);
+    } else {
+      await waitForApiAuth(init && init.signal);
+    }
 
     const isReq = typeof Request !== "undefined" && input instanceof Request;
     const retryInput = isReq ? input.clone() : input;
 
-    const token = currentUser ? await getToken(false) : null;
+    const token = (!usedCookieFastPath && currentUser) ? await getToken(false) : null;
     const [req1, opts1] = buildAuthorizedArgs(input, init, token);
     let res = await rawFetch(req1, opts1);
 
     if (res.status === 401) {
+      clearSyncedSession();
+      if (usedCookieFastPath) {
+        await waitForApiAuth(init && init.signal);
+      }
       if (currentUser) {
         const synced = await syncSession(currentUser, true);
         if (synced.status === 403) {

@@ -173,6 +173,13 @@ async function boot(){
       .then(d => { if (d && d.version && !BUILD) BUILD = d.version; })
       .catch(() => {});
   }
+  let start = { ch:0, page:0 }, localT = 0;
+  try { const s = JSON.parse(localStorage.getItem(LKEY)); if (s){ start = s; localT = s.t || 0; } } catch(e){}
+  // Kick off the chapter flow fetch in parallel with book metadata so the two
+  // round trips overlap instead of stalling sequentially (saves ~700-800 ms on
+  // typical mobile/Wi-Fi). If the server reports a newer position in a different
+  // chapter, loadChapter simply fetches that one instead.
+  fetchChapter(start.ch || 0).catch(() => {});
   try {
     if (window.StoryPerf) StoryPerf.mark("meta_fetch_start");
     const tMeta = window.StoryPerf ? StoryPerf.now() : 0;
@@ -194,8 +201,6 @@ async function boot(){
   if (META.status !== "ready" && META.status !== "baking"){ $("#splash").textContent = "Still processing… " + (META.detail||""); setTimeout(boot,3000); return; }
   $("#bk").textContent = META.title;
   $("#chap").innerHTML = (META.chapters||[]).map(c => `<option value="${c.idx}">${c.title}</option>`).join("");
-  let start = { ch:0, page:0 }, localT = 0;
-  try { const s = JSON.parse(localStorage.getItem(LKEY)); if (s){ start = s; localT = s.t || 0; } } catch(e){}
   // Cross-device sync: if another device saved a newer position to the server,
   // resume from that (mapped back onto this reflowed view) rather than this
   // device's stale local page. Local wins on a tie so an offline read isn't lost.

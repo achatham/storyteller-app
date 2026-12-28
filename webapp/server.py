@@ -480,6 +480,16 @@ def schedule_prefetch(book_id: int, start: int, n: int, total: int):
             asyncio.create_task(_safe_ensure(book_id, i))
 
 
+async def _prefetch_async(book_id: int, start: int, n: int, total: int):
+    """Run prefetch status checks in a background thread off the image response path."""
+    try:
+        for i in range(start, min(start + n, total)):
+            if await asyncio.to_thread(db.scene_status, book_id, i) is None:
+                asyncio.create_task(_safe_ensure(book_id, i))
+    except Exception:  # noqa: BLE001 -- prefetch is best-effort
+        pass
+
+
 # ---------------- processing ----------------
 
 def start_processing(book_id: int):
@@ -733,11 +743,16 @@ def api_book(book_id: int):
         bk = db.bake_get(book_id)
         if not bk:
             return None
+        done_pages = (
+            db.bps_counts(book_id).get("done", 0)
+            if bk.get("status") == "baking"
+            else int(bk.get("done_pages") or 0)
+        )
         return {
             "status": bk["status"],
             "round": bk["round"],
             "total_pages": bk["total_pages"],
-            "done_pages": db.bps_counts(book_id).get("done", 0),
+            "done_pages": done_pages,
         }
 
     need_progress = "position" not in b or "position_at" not in b
@@ -1612,8 +1627,7 @@ async def api_scene_image(book_id: int, idx: int, request: Request):
         raise HTTPException(404, "no such page")
     with perf.span("scene_data"):
         data = await asyncio.to_thread(db.scene_data, book_id, idx)
-    with perf.span("prefetch_check"):
-        schedule_prefetch(book_id, idx + 1, PREFETCH, book["num_pages"])
+    asyncio.create_task(_prefetch_async(book_id, idx + 1, PREFETCH, book["num_pages"]))
     if data:
         perf.set_meta("hit", True)
         perf.set_meta("bytes", len(data))
