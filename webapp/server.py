@@ -719,11 +719,13 @@ def _timed_call(timer: perf.RequestTimer | None, name: str, fn, *args):
 
 
 @app.get("/api/books/{book_id}")
-async def api_book(book_id: int):
+def api_book(book_id: int):
+    import concurrent.futures
+
     timer = perf.current()
     perf.set_meta("book_id", book_id)
     with perf.span("get_book"):
-        b = await asyncio.to_thread(db.get_book, book_id)
+        b = db.get_book(book_id)
     if not b:
         raise HTTPException(404, "no such book")
 
@@ -738,40 +740,37 @@ async def api_book(book_id: int):
             "done_pages": db.bps_counts(book_id).get("done", 0),
         }
 
-    tasks = [
-        asyncio.to_thread(_timed_call, timer, "chapters", db.get_chapters, book_id),
-        asyncio.to_thread(_timed_call, timer, "jobs", db.jobs_for_book, book_id),
-        asyncio.to_thread(_timed_call, timer, "bake", _load_bake),
-    ]
     need_progress = "position" not in b or "position_at" not in b
     need_scenes = b.get("scenes_done") is None
-    if need_progress:
-        tasks.append(
-            asyncio.to_thread(
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        f_chapters = ex.submit(_timed_call, timer, "chapters", db.get_chapters, book_id)
+        f_jobs = ex.submit(_timed_call, timer, "jobs", db.jobs_for_book, book_id)
+        f_bake = ex.submit(_timed_call, timer, "bake", _load_bake)
+        f_progress = (
+            ex.submit(
                 _timed_call, timer, "progress",
                 lambda: (db.get_progress(book_id), db.get_progress_at(book_id)),
             )
+            if need_progress else None
         )
-    if need_scenes:
-        tasks.append(
-            asyncio.to_thread(
+        f_scenes = (
+            ex.submit(
                 _timed_call, timer, "scene_progress",
                 lambda: db.scene_progress(book_id).get("done", 0),
             )
+            if need_scenes else None
         )
-
-    results = await asyncio.gather(*tasks)
-    chapters, book_jobs, bake_info = results[0], results[1], results[2]
-    idx = 3
-    if need_progress:
-        position, position_at = results[idx]
-        idx += 1
-    else:
-        position, position_at = b["position"], b["position_at"]
-    if need_scenes:
-        scenes_done = results[idx]
-    else:
-        scenes_done = b["scenes_done"]
+        chapters = f_chapters.result()
+        book_jobs = f_jobs.result()
+        bake_info = f_bake.result()
+        if f_progress is not None:
+            position, position_at = f_progress.result()
+        else:
+            position, position_at = b["position"], b["position_at"]
+        if f_scenes is not None:
+            scenes_done = f_scenes.result()
+        else:
+            scenes_done = b["scenes_done"]
 
     perf.set_meta("chapters", len(chapters))
     return {
